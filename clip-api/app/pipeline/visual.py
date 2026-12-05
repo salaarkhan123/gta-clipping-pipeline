@@ -1,4 +1,8 @@
-"""Visual search: embed sampled frames with CLIP once per upload, then match text queries against them."""
+"""Visual search: embed sampled frames with CLIP once per upload, then match text queries against them.
+
+The same index also gives a moment signal, `visual_action` (action_values): how much more each frame looks like
+game action than like a menu, a lobby or an idle screen. It ships at weight 0 in pipeline.WEIGHTS and is computed
+only when that weight is raised, after scripts/fit_signal_weights.py measured it on the owner's labels."""
 import statistics
 import subprocess
 import threading
@@ -129,3 +133,40 @@ def search_visual(emb: np.ndarray, step: float, embedder, query: str, limit: int
                     "text": f"Looks like: {query}", "score": round(min(0.95, 0.5 + zmax / 12), 3), "kind": "visual"})
     out.sort(key=lambda m: (-m["score"], m["start"]))
     return out[:limit]
+
+
+# What "something is happening" and "nothing is happening" look like, in words. Zero-shot: nothing was trained on
+# these, and how well they separate real gaming footage is unmeasured until the labels say (fit_signal_weights.py).
+ACTION_PROMPTS = (
+    "a screenshot of intense video game action: a car chase, a shootout, a fight, an explosion or a crash",
+    "a screenshot of a video game with a kill, a knockdown, a win or a big score on screen",
+    "a streamer on camera shouting, laughing or reacting with surprise",
+)
+IDLE_PROMPTS = (
+    "a screenshot of a video game menu, lobby, loading screen, map or settings screen",
+    "a starting soon, be right back or offline screen of a live stream",
+    "a screenshot of a video game character standing still with nothing happening",
+)
+VISUAL_ACTION = "visual_action"
+
+
+def action_values(emb: np.ndarray, step: float, embedder, seconds: int) -> list[float]:
+    """One value per second of the source, from its visual index: how much closer the frame of that second is to
+    the action prompts than to the idle ones (the best of each), shifted so the least action-like frame is 0.
+
+    Raw values for the pipeline to score against their own rolling baseline, like every timeline signal: a second
+    counts when it looks more like action than the minutes around it. `seconds` is the length to return; seconds
+    past the last indexed frame are 0."""
+    if len(emb) == 0 or seconds <= 0:
+        return [0.0] * max(0, seconds)
+    tv = embedder.embed_text([*ACTION_PROMPTS, *IDLE_PROMPTS])
+    sims = emb.astype(np.float32) @ np.asarray(tv, dtype=np.float32).T            # [frames, prompts]
+    margin = sims[:, :len(ACTION_PROMPTS)].max(axis=1) - sims[:, len(ACTION_PROMPTS):].max(axis=1)
+    margin = margin - float(margin.min())
+    out = np.zeros(seconds)
+    for i, v in enumerate(margin):                    # frame i shows the source from i * step to (i + 1) * step
+        a, b = int(round(i * step)), min(seconds, max(int(round(i * step)) + 1, int(round((i + 1) * step))))
+        if a >= seconds:
+            break
+        out[a:b] = v
+    return [round(float(v), 5) for v in out]

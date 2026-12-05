@@ -170,6 +170,45 @@ one `game` and one `held_out` per video; unique ids; two rated rows of one video
 (the same moment rated twice). `source` records which runs offered a row (`clutchclips:<run>#<rank>`, joined with
 `+` when several did, `owner` for one you added); it stays in the CSV and the labeller never shows it.
 
+## Fitting the signal weights (after the sheet is rated)
+
+Which signals find good moments is measured, not guessed. `pipeline.WEIGHTS` has a weight per signal; the sound
+events (gunshot, explosion, siren, crash, scream, laughter), the HUD text and the scene cuts ship at 0 until this
+says they help. So does the picture signal, `visual_action` (CLIP: does the screen look like action or like a menu).
+
+```bash
+python scripts/fit_signal_weights.py eval/labels-v2.csv \
+    gta-online-1=~/ClutchClips-eval/gta-online-1.mkv gta-rp-1=~/ClutchClips-eval/gta-rp-1.mp4 \
+    valorant-1=~/ClutchClips-eval/valorant-1.mp4 --cache ~/ClutchClips-eval/signals \
+    --runs eval/runs --out signal-weights.json
+```
+
+It measures every signal on each video once (no AI, no rendering; kept in `--cache`), then prints, for the tuning
+videos:
+
+| Column | Meaning |
+|---|---|
+| active | share of the video's seconds where the signal is above zero |
+| good, weak | rated moments it was compared on (rated 2 or 3, and rated 1) |
+| AUC | the chance a good moment scores higher on this signal than a weak one: 0.5 is a coin flip |
+| alone | hits among the 20 best moments picked by this signal alone |
+
+and the current weights against the fitted ones (hits, misses, unrated, 3s found). The held-out video gets totals
+only, with the weights already fixed. A signal whose detector is not installed is listed as not measured: the sound
+events need TensorFlow and the YAMNet model on the machine that runs this. The picture signal needs the CLIP
+model (fastembed downloads it on first use) and embeds a frame every 2 seconds, so the first measurement of a
+2-hour video takes a while; `--cache` keeps it.
+
+Rules it keeps:
+- under 30 rated moments on the tuning videos (`--min-rated`): it reports and fits nothing;
+- a fit that does not beat the current weights on the tuning videos is not written;
+- unrated picks count as misses, which favours the current weights, because their picks are the ones in the sheet.
+
+So after a fit, rate what it picked before trusting it: `--runs` writes each tuning video's fitted picks as a run
+file, `label_moments.py add ... --job eval/runs/<vod>.fitted.json` adds the ones the sheet does not cover, you rate
+them blind in the labeller, and you fit again. When two rounds agree, put the JSON from `--out` in `SIGNAL_WEIGHTS`
+(clip-api/DEPLOY.md) and report `eval_clips.py` before and after in the PR.
+
 ## Later: head-to-head against Wayin (optional, not part of the steps above)
 
 Once the engine is tuned, the same sheet can score Wayin's clips next to ours. This needs paid Wayin exports, so it

@@ -36,7 +36,8 @@ from .pipeline.stt import complete, extract_audio, provider_for
 from .pipeline.thumbs import canvas_of, write_thumbnail
 from .pipeline.transcribe import FasterWhisperTranscriber, Transcriber, Transcript, in_language
 from .pipeline.translate import detect_language, run_text_job, transcript_language, translate_captions
-from .pipeline.visual import FastembedClip
+from .pipeline.ff import probe
+from .pipeline.visual import VISUAL_ACTION, FastembedClip, action_values, build_visual_index
 from .security import is_public_https_url
 from .storage import get_storage, transcript_key, transcript_parts_key, vindex_key
 from .thumbnail_jobs import PREFIX as THUMB_PREFIX, is_thumbnail_job, run_thumbnail_job, thumbnail_keys
@@ -185,6 +186,48 @@ def save_parts(storage, upload_id: str, heard: Heard, work: Path) -> None:
         storage.put(transcript_parts_key(upload_id), work / "transcript-parts.json")
     except Exception:
         log.exception("could not keep the transcript pieces of %s", upload_id)
+
+
+def screen_action(storage, upload_id: str, src: Path, embedder, work: Path, deadline, timer) -> list[float]:
+    """Per second of the upload, how much the picture looks like game action (visual.action_values). Reads the
+    upload's stored visual index, or builds and stores it (the same file Video Finder's visual search keeps)."""
+    import numpy as np
+    info = probe(src, deadline)
+    vkey, local = vindex_key(upload_id), work / "vindex-action.npz"
+    if storage.exists(vkey):
+        storage.fetch(vkey, local)
+        with np.load(local) as z:
+            emb, step = z["emb"], float(z["step"])
+        timer.count("visual_index_reused")
+    else:
+        emb, step = build_visual_index(src, info, embedder, deadline)
+        np.savez(local, emb=emb, step=step)
+        storage.put(vkey, local)
+        timer.count("visual_index_frames", len(emb))
+    return action_values(emb, step, embedder, int(info.duration) + 1)
+
+
+def signal_weights(configured: str) -> dict[str, float]:
+    """The server's weights for the moment signals from SIGNAL_WEIGHTS: {signal: weight}, only signals the pipeline
+    knows and only numbers from 0 to 5. Empty when nothing is configured or the setting is unreadable (the
+    pipeline's own defaults then apply; a bad setting never fails a job)."""
+    from .pipeline import WEIGHTS
+    if not configured.strip():
+        return {}
+    try:
+        table = json.loads(configured)
+    except ValueError:
+        table = None
+    if not isinstance(table, dict):
+        log.warning("SIGNAL_WEIGHTS is not a JSON object; using the default signal weights")
+        return {}
+    out = {}
+    for name, value in table.items():
+        if name not in WEIGHTS or isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 5:
+            log.warning("SIGNAL_WEIGHTS: ignoring %r (an unknown signal, or a weight outside 0 to 5)", str(name)[:40])
+            continue
+        out[name] = float(value)
+    return out
 
 
 def game_weights(template_id: str | None, configured: str) -> tuple[dict | None, str]:
@@ -528,12 +571,19 @@ def process_job(job_id: str, transcriber: Transcriber | None = None, pipeline=ru
                                    score_weights=weights, score_weights_version=weights_version,
                                    chat_motion_sample=s.chat_motion_sample,
                                    **options)   # (render, agent B; U4 quality floor; per-game rank weights)
+            server_weights = signal_weights(s.signal_weights)
+            if server_weights:      # SIGNAL_WEIGHTS; a template's own weights win for the signals it names
+                opts.weights = {**server_weights, **(opts.weights or {})}
             # Wave B1: encode concurrency is an ops knob (RENDER_WORKERS), not a per-job client option.
             opts.render_workers = s.render_workers
             opts.judge_frames = s.judge_frames      # an ops knob (JUDGE_FRAMES), not a per-job client option
             # The pipeline's judge takes (text, frame, context); the AI client takes (text, context, frame).
             extra = ({"judge": lambda text, frame, ctx: ai.clip_meta(text, {**ctx, **lang_ctx}, frame),
                       "fast_transcriber": indexer} if ai is not None else {})
+            if embedder is not None and (opts.weights or {}).get(VISUAL_ACTION, 0) > 0:
+                # Only with a weight (SIGNAL_WEIGHTS or a template): what is on screen, from the upload's visual
+                # index. The index is the one Video Finder stores, so whichever job comes first builds it once.
+                extra["visual_action"] = lambda: screen_action(storage, upload_id, src, embedder, work, deadline, timer)
             if ai is not None and s.llm_pass and hasattr(ai, "propose_moments"):
                 extra["proposer"] = ai.propose_moments          # (U3) reads the whole transcript, when there is one
             if ai is not None and hasattr(ai, "rewrite_hook"):  # (U4) a hook that repeats another clip's is rewritten
