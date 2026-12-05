@@ -119,14 +119,16 @@ export function Nav() {
   const cta = authed ? { href: "/dashboard/", text: "My dashboard" } : { href: "/login/?new=1", text: "Start free" };
   return (
     <header className="sticky top-0 z-50">
-      {/* The slim bar above the nav. It says only what is true today: what a new account starts with. */}
-      <Link href={cta.href} className="flex h-12 items-center justify-center gap-2 bg-[linear-gradient(90deg,#070908,#141a12,#070908)] px-gutter text-center text-[14px] font-medium text-text narrow:h-10 narrow:text-[13px]">
+      {/* The slim bar above the nav, in the headline pill's lime glow. It says only what is true today: what a new
+          account starts with. */}
+      <Link href={cta.href} className="flex h-12 items-center justify-center gap-2 px-gutter shadow-[inset_0_-1px_0_var(--glow-line)] [background:var(--glow-fill)] text-center text-[14px] font-medium text-text narrow:h-10 narrow:text-[13px]">
         <span className="truncate">{`New accounts start with ${freeCredits(signup).toLowerCase()}. No card needed.`}</span>
         <span className="flex-none underline-offset-4 hover:underline narrow:hidden">{cta.text} →</span></Link>
       <div className="relative flex h-nav items-center justify-between gap-5 bg-[rgba(0,0,0,.82)] px-8 backdrop-blur-md narrow:h-[60px] narrow:px-gutter">
         <Logo />
         <nav aria-label="Main" className="flex flex-1 items-center justify-center narrow:hidden">
           <ToolsMenu />
+          <Link href="/league/" className={NAV_LINK}>Creators League</Link>
           <Link href="/pricing/" className={NAV_LINK}>Pricing</Link>
           <a href={DOCS} className={NAV_LINK}>API</a>
           <Link href="/contact/" className={NAV_LINK}>Contact</Link>
@@ -146,6 +148,7 @@ export function Nav() {
             ? <Link key={t.id} href={toolHref(t)} className="flex min-h-[44px] items-center gap-3 rounded-12 px-1 text-[16px] text-fg"><Icon name={t.icon} size={18} className="text-fg-2" />{t.name}</Link>
             : <div key={t.id} className="flex min-h-[44px] items-center gap-3 px-1 text-[16px] text-fg-2"><Icon name={t.icon} size={18} />{t.name}<ComingSoonBadge short /></div>)}
           <p className="px-1 pb-1 pt-4 text-caption font-medium uppercase tracking-[.04em] text-fg-3">ClutchClips</p>
+          <Link href="/league/" className="flex min-h-[44px] items-center px-1 text-[16px] text-fg">Creators League</Link>
           <Link href="/pricing/" className="flex min-h-[44px] items-center px-1 text-[16px] text-fg">Pricing</Link>
           <a href={DOCS} className="flex min-h-[44px] items-center px-1 text-[16px] text-fg">API</a>
           <Link href="/contact/" className="flex min-h-[44px] items-center px-1 text-[16px] text-fg">Contact</Link>
@@ -174,6 +177,7 @@ export function Footer() {
         <nav aria-label="Product">
           <h3 className={FOOT_HEAD}>Product</h3>
           <Link href="/#features" className={FOOT_LINK}>Features</Link>
+          <Link href="/league/" className={FOOT_LINK}>Creators League</Link>
           <Link href="/pricing/" className={FOOT_LINK}>Pricing</Link>
           <a href={DOCS} className={FOOT_LINK}>API docs</a>
         </nav>
