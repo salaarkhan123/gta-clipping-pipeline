@@ -3,7 +3,7 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_PACKS = json.dumps([
@@ -142,6 +142,10 @@ class Settings(BaseSettings):
     # proposes moments for the judge (app/pipeline/llm_pass.py). Costs tokens per job (measured in the U3 PR);
     # false: candidates are nominated from the signals only, as before.
     llm_pass: bool = True
+    # Frames of each candidate the AI judge is shown, spread over it in time order: 1 (the middle frame only, as
+    # before), 3 or 5. More frames show what happens on screen (a chase, a kill, a reaction) and cost more input
+    # tokens per candidate: each 640-pixel frame is roughly 300 tokens. Costs tokens per job; no credit price changes.
+    judge_frames: int = 3
     # (U4) Automatic discovery (a clip-length bucket and no clip count): the AI rating (0-100) a moment needs to become
     # a clip. No quota: a video gets as many clips as it has moments this good, never filler. Tune on tuning videos.
     clip_quality_floor: int = Field(40, ge=0, le=100)
@@ -149,6 +153,11 @@ class Settings(BaseSettings):
     # "payoff": n, "clarity": n, "emotion": n, "pacing": n}}. Empty: every game ranks by the plain mean. Fill it from
     # scripts/fit_score_weights.py, which fits on the owner's labels (tuning videos only).
     score_weights: str = ""
+    # The server's weights for the moment signals, over the pipeline's hand-set defaults (pipeline.WEIGHTS): JSON
+    # {"<signal>": weight 0 to 5}, e.g. {"gunshot": 0.5, "laughter": 0.25}. Empty: the defaults. A template's own
+    # weights still win for the signals it names. This is how a signal that ships at 0 (sound events, HUD text) is
+    # turned on without a code change, after scripts/fit_signal_weights.py measured it on the owner's labels.
+    signal_weights: str = ""
 
     # Premium AI thumbnails (#140, paid; owner OK 2026-11-17). Off until real provider testing and a quality check
     # are done: off, the premium routes answer 404 `premium_thumbnails_off` and /v1/options does not list them. The
@@ -164,10 +173,22 @@ class Settings(BaseSettings):
     # Pipeline
     whisper_model: str = "small.en"   # captions. "none" disables transcription and captions
     whisper_index_model: str = "base.en"   # full-video search index: smaller and several times faster
-    # Whole-recording transcription. "local" runs the Whisper models above; hosted providers are added with
-    # their adapters. TRANSCRIBE_PARALLEL chunks run at once: leave it at 1 on a 4 vCPU server (one model already
-    # uses every core) and raise it on a machine with 8 or more (see DEPLOY.md, "Measuring speed").
+    # S5 / #99 GPU plug-in points. Defaults keep the CPU path. Do not flip in production without an
+    # owner-OK measured bench (scripts/bench_nvenc.py) and a provisioned GPU worker. Agents never
+    # provision paid GPUs. See docs/ops/gpu-bench-recommendations.md.
+    video_encoder: str = "libx264"    # libx264 (default) | h264_nvenc (bench / future only)
+    whisper_device: str = "cpu"       # cpu (default) | cuda (faster-whisper CUDA stub)
+    nvdec: bool = False               # optional -hwaccel cuda; not wired into render_clip yet
+    # Whole-recording transcription. "local" runs the Whisper models above. "whisper_api" sends the audio to a hosted
+    # Whisper behind the OpenAI-compatible POST <TRANSCRIPTION_API_URL>/audio/transcriptions (app/pipeline/stt.py):
+    # it costs money per audio hour at the provider and sends users' audio to that provider (DEPLOY.md, "Hosted
+    # transcription"). TRANSCRIBE_PARALLEL chunks run at once for the local model: leave it at 1 on a 4 vCPU server
+    # (one model already uses every core) and raise it on a machine with 8 or more (see DEPLOY.md, "Measuring speed").
     transcription_provider: str = "local"
+    transcription_api_url: str = ""           # the API base, https only, e.g. https://api.groq.com/openai/v1
+    transcription_api_key: str = ""           # set it on the server only, never in chat or git
+    transcription_api_model: str = ""         # a model with word timestamps, e.g. whisper-large-v3-turbo
+    transcription_api_parallel: int = Field(4, ge=1, le=16)   # chunks uploaded at once (the provider's rate limit)
     transcribe_parallel: int = Field(1, ge=1, le=8)
     transcribe_chunk_sec: int = Field(300, ge=60, le=1800)
     # Clip Maker transcribes the whole recording first (with word timings) and keeps it for every later job on the
@@ -193,6 +214,15 @@ class Settings(BaseSettings):
     # Jobs one worker process runs at once. 2 is the most a 4 vCPU / 8 GB server holds (ffmpeg and Whisper
     # both use every core); raise the limit only with a bigger server and a new benchmark.
     worker_concurrency: int = Field(1, ge=1, le=2)
+    # Chat-band sample mode for onscreen_chat_motion (signals.CHAT_MOTION_SAMPLES).
+    # Default "dense" (fps=2) keeps historical behaviour. For preview latency with chat_region set,
+    # prefer "coarse" (fps=0.5 + interpolate, parallel on long VODs) or "sparse" (fps=1); "lite" is
+    # sparse-rate at scale=240. Measured on synth-30min: coarse ≈1.8× faster than sparse at equal
+    # chat-burst ranking quality; H.264 decode is the floor so density alone cannot reach 2×.
+    chat_motion_sample: str = "dense"
+    # How many clip encodes one Clip Maker job may run at once (Wave B1). 1 = serial (default, safe on 4 vCPU).
+    # Raise on a machine with spare cores after measuring with scripts/job_timings.py; cap 8.
+    render_workers: int = Field(1, ge=1, le=8)
     sentry_dsn: str = ""
 
     # Social publishing (docs/publishing.md). Off by default: routes answer 404 publishing_disabled.
@@ -211,6 +241,22 @@ class Settings(BaseSettings):
     instagram_client_secret: str = ""
     facebook_client_id: str = ""
     facebook_client_secret: str = ""
+
+    @field_validator("judge_frames")
+    @classmethod
+    def _odd_frames(cls, v: int) -> int:
+        if v not in (1, 3, 5):      # odd, so the middle frame is always one of them (pipeline.JUDGE_FRAME_CHOICES)
+            raise ValueError("JUDGE_FRAMES must be 1, 3 or 5")
+        return v
+
+    @property
+    def transcription_api(self):
+        """Where the hosted transcription provider lives (stt.HostedApi), or None when it is not the provider."""
+        if self.transcription_provider != "whisper_api":
+            return None
+        from .pipeline.stt import HostedApi
+        return HostedApi(self.transcription_api_url.strip(), self.transcription_api_key.strip(),
+                         self.transcription_api_model.strip(), self.transcription_api_parallel)
 
     @property
     def packs(self) -> list[dict]:
@@ -258,6 +304,9 @@ class Settings(BaseSettings):
             problems.append("STORAGE_BACKEND must be s3 in production (local disk is for dev only)")
         if bool(self.stripe_secret_key) ^ bool(self.stripe_webhook_secret):
             problems.append("STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET must both be set, or both empty")
+        api = self.transcription_api
+        if api is not None:
+            problems += api.problems()        # names the settings; never shows the key
         if problems:
             raise RuntimeError("Unsafe production config: " + "; ".join(problems))
 

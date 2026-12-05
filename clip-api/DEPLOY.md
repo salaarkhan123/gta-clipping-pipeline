@@ -64,11 +64,35 @@ A job from before stage timing existed has only the coarse stages shown in the d
 uses those. Without a server: `python scripts/bench_pipeline.py <video> --max-clips 10` runs the pipeline locally
 (no AI judge) and prints the same stages.
 
+**Transcript reuse (U1).** Repeat jobs on the same upload report `transcript_reused` /
+`transcript_transcribed` / `transcript_reuse_rate` in the rates line (and `transcript_cached` for Finder /
+transcript tools). How to confirm a hit on a re-run: [docs/transcript-reuse.md](docs/transcript-reuse.md).
+
 ## Transcription settings
 
-- `TRANSCRIPTION_PROVIDER=local` (the only provider so far): whole recordings are transcribed by the local Whisper
-  models, in chunks cut at quiet points. Hosted providers are added with their adapters; an unknown name stops the
-  worker at start with a clear message.
+- `TRANSCRIPTION_PROVIDER=local` (the default): whole recordings are transcribed by the local Whisper models, in
+  chunks cut at quiet points. An unknown name, or a hosted provider that is not fully configured, stops the worker
+  at start with a clear message.
+- **Hosted transcription** (`TRANSCRIPTION_PROVIDER=whisper_api`): whole recordings go to a hosted Whisper behind
+  the OpenAI-compatible `POST <TRANSCRIPTION_API_URL>/audio/transcriptions` (`response_format=verbose_json`,
+  `timestamp_granularities[]=word,segment`). Set `TRANSCRIPTION_API_URL` (the https API base, for example
+  `https://api.groq.com/openai/v1`), `TRANSCRIPTION_API_KEY` (on the server only) and `TRANSCRIPTION_API_MODEL`
+  (a model that returns word timestamps, for example `whisper-large-v3-turbo`; a model that returns text only is
+  refused, because cuts and captions are never timed by guessing). `TRANSCRIPTION_API_PARALLEL` (default 4, up to
+  16) chunks are uploaded at once: lower it if the provider answers 429.
+  - It is what makes `TRANSCRIBE_WHOLE=true` practical on the droplet: the whole transcript then comes back in
+    seconds per chunk instead of loading the CPU, and the AI's transcript pass (U3) can run on every job.
+  - Chunks are the same quiet-point chunks as the local provider, capped at 10 minutes (a 16 kHz mono WAV of
+    19 MB, under the 25 MB upload limit hosts apply). A busy or failing host is tried 3 times per chunk.
+  - **If the host is down** a Clip Maker job still finishes: its clips are picked from the signals, as without a
+    whole transcript, and the job's counts show `transcribe_whole_failed`. A transcript, summary or Video Finder
+    job fails and is refunded, as any failed job.
+  - The clips' burned captions still come from the local caption model (`WHISPER_MODEL`), which transcribes only
+    the clips that are made. The hosted text is what the AI reads, what Video Finder searches and what the
+    transcript download returns.
+  - **Money and privacy (owner):** the provider bills per audio hour (no credit price changes with it), and
+    users' audio is sent to that provider. Accept its data processing agreement and list it on `/privacy` before
+    turning it on (docs/launch-checklist.md, item 3).
 - `TRANSCRIBE_PARALLEL` (default 1, up to 8): chunks transcribed at once, for whole-recording transcription (Video
   Finder's index today). Leave it at 1 on the 4 vCPU droplet: one model already uses every core. On a machine
   with 8 or more cores try 2 to 4 and compare with `scripts/job_timings.py`. Each extra one adds memory.
@@ -99,6 +123,12 @@ uses those. Without a server: `python scripts/bench_pipeline.py <video> --max-cl
   `llm_pass_failed`. `false` turns it off. **U3 only runs when Heard covers the analysed range** (whole mode
   via env or per-job opt-in, or an earlier full transcript): keep the global default false on CPU; opt in per
   job or set `TRANSCRIBE_WHOLE=true` once hosted transcription lands.
+- `JUDGE_FRAMES` (default `3`; `1`, `3` or `5`): how many frames of each candidate the AI judge is shown, spread
+  evenly over the moment in time order and labelled with their time marks. One frame cannot show a chase, a fight
+  or a kill; three show what changes on screen. `1` is the old behaviour (the middle frame only). Each 640-pixel
+  frame is roughly 300 input tokens, so `3` adds about 600 input tokens per judged candidate (an estimate from the
+  image size, not a measurement: read `judge_ai` in a job's stages and the provider's usage page). The frames are
+  cut in parallel (4 at a time); a job's counts show `judge_frames`. No credit price changes with it.
 - `CLIP_QUALITY_FLOOR` (default 40, U4): with a clip-length bucket and no clip count (automatic discovery), a moment
   becomes a clip only when the AI rates it at least this (0-100; an ordinary clip is about 50). There is no quota: a
   long video gets as many clips as it has moments this good, at most 50, and none becomes filler; a job with none is
@@ -111,6 +141,19 @@ uses those. Without a server: `python scripts/bench_pipeline.py <video> --max-cl
   which fits on the owner's labels (tuning videos only, at least 30 rated clips per game) and prints each
   sub-score's rank correlation and precision@k against them. A clip records which weights ranked it
   (`features.rank_weights`, `features.rank_score`).
+- `SIGNAL_WEIGHTS` (default empty): the server's weights for the moment signals, as JSON `{"<signal>": weight}`
+  with weights from 0 to 5, over the hand-set defaults in `app/pipeline/__init__.py` (`WEIGHTS`). Example:
+  `{"gunshot": 0.5, "laughter": 0.25}`. A template's own weights still win for the signals it names. Unknown
+  signals and bad numbers are ignored with a log line; a bad setting never fails a job. Fill it from
+  `scripts/fit_signal_weights.py` (eval/README.md, "Fitting the signal weights"), never by feel: a signal with a
+  weight is computed on every job, so a sound-event weight needs TensorFlow and the YAMNet model on the worker.
+  Without them the job goes on without those signals and its counts show `sound_events_unavailable`.
+  - `visual_action` is the picture signal: how much more each second looks like game action (a chase, a fight,
+    a kill, a reaction on camera) than like a menu, lobby or idle screen, from the upload's CLIP index (the one
+    Video Finder's visual search stores, so whichever job comes first builds it once). It needs `VISUAL_SEARCH=true`
+    (the CLIP model is already in the image). With a weight, the first clip job on an upload embeds one frame
+    every 2 seconds, which adds minutes on a long video on CPU: read the `visual_action` stage in a job's
+    timings before leaving it on. It is zero-shot and unmeasured on real footage; the default weight is 0.
 - Repeats (no setting): two candidates on the same screen (a lobby, a respawn or starting-soon screen, a loop) are
   one moment and only the better is kept; off in a video whose frames all look alike (a fixed camera). Job counts
   `repeat_picture`, `repeat_topic`, `repeat_speech` say how many candidates were dropped as repeats.
@@ -168,6 +211,51 @@ Default: one job at a time. Two ways to add capacity:
 
 After either change, run the 10-clip benchmark twice at the same time and compare with SPEC.md §10 B before
 relying on it.
+
+## Dedicated render worker (setup B / S4) — optional
+
+SPEC section 14 setup B puts analysis on the current droplet and clip encodes on a second, larger
+CPU-optimized host. That split is ticket **S4 / #98** (`WORKER_STAGES` per process). Until that role code
+ships, every worker process still runs the whole pipeline (download, transcribe, render, store). A second
+container on a bigger box therefore still loads Whisper and CLIP; it only helps as extra job slots, not as a
+true render-only machine. See `docs/render-worker.md` for the full ops note.
+
+**When to split (owner decision).** Keep one droplet while queue time and export SLOs are acceptable. Add a
+dedicated render host only when:
+
+1. Render dominates wall time (historically ~60% of a 2 h job on the 4 vCPU box — `measured` 2026-11-15 in
+   SPEC.md §10 B; re-check with `scripts/job_timings.py` on your footage).
+2. You need more parallel preview encodes than one box can hold without thrashing.
+3. You accept the fixed monthly cost of a second machine (owner provisions and pays; agents never sign up or
+   deploy paid infra, and must not enable paid cloud GPUs).
+
+**Env knobs** (same `.env` on every app container; restart with `docker compose up -d` for the services that
+changed, when no job is RUNNING):
+
+| Knob | Default | What it does |
+|---|---|---|
+| `WORKER_CONCURRENCY` | `1` (max `2` in code) | Jobs one worker *process* runs at once. Shares one model load. Cap stays 2 until a bigger-host benchmark and a code change raise `le=2`. |
+| `RENDER_WORKERS` | `1` (max `8`) | Clip encodes *inside one Clip Maker job*. `1` = serial — **required default on the 8 GB droplet** (historical ffmpeg OOM at ~5.5–5.8 GB RSS). Raise only after measuring peak RSS + wall with `scripts/job_timings.py` on a larger host. |
+
+Total in-flight jobs ≈ worker containers × `WORKER_CONCURRENCY`. Parallel encodes per job ≈ `RENDER_WORKERS`.
+Those knobs are independent. Do **not** assume `RENDER_WORKERS>1` is safe on 8 GB without a measured soak.
+
+**Hardware sizing (hypotheses, not measured).** Public DigitalOcean list prices read for research on
+2026-11-20; throughput on these shapes for ClutchClips is **not measured** until the owner runs a timing job.
+
+| Shape | Role | List price (public) | Hypothesis |
+|---|---|---|---|
+| Basic 4 vCPU / 8 GiB | API, DB, analysis (today) | ~$48 / month | Keep as the always-on box. |
+| CPU-Optimized 16 vCPU / 32 GiB | Setup B render worker | ~$336 / month (~$0.50 / hour) | Candidate for many parallel `RENDER_WORKERS` and/or several worker containers. Speed-up vs the 4 vCPU box is **not measured**. Idle all month costs ~7× the small droplet. Prefer create-for-backlog / destroy-after if the cloud bills per second. |
+| GPU droplet / cloud GPU | S5 (#99) only | higher $/hour | Out of scope here. Do not provision. Benchmark only with owner OK. |
+
+**Compose stub.** `docker-compose.yml` includes a fully commented `render-worker` service example. Default
+`docker compose up` behaviour is unchanged. Uncomment and start it only on a host the owner already
+provisions, with shared storage (`STORAGE_BACKEND=s3` or equivalent) so both machines see the same uploads and
+clips. Prefer waiting for S4 role split before treating it as render-only.
+
+**No API change.** This section and the compose stub document an ops option. They do not change public routes,
+credits, or job contracts.
 
 ## Plans and Stripe Prices
 

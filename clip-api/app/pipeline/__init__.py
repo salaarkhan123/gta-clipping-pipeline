@@ -30,8 +30,9 @@ import time
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable
+import threading
 
 import numpy as np
 
@@ -46,8 +47,9 @@ from .timing import Timer
 from .stt import SourceAudio, slice_wav
 from .heard import Heard, model_of
 from .signals import CHAT_LAG, audio_rms_db, baseline_z, normalise, onscreen_chat_motion
-from .timeline import AUDIO as TIMELINE_AUDIO, STANDBY_REJECT, audio_timeline, keyframes, scene_changes, \
-    standby_seconds, wav_timeline
+from .timeline import AUDIO as TIMELINE_AUDIO, HUD as TIMELINE_HUD, STANDBY_REJECT, audio_timeline, keyframes, \
+    scene_changes, standby_seconds, wav_timeline
+from .sound_events import EVENTS as SOUND_EVENTS, score_wav as score_sound_events
 from .transcribe import (Transcriber, Transcript, exclamation_hits, extract_wav, in_language, snap_to_sentences,
                          snap_to_speech)
 from .edit import FLASH_LEN, KEEP_PAUSE, MAX_REMOVED, avoid_words, cut, duration as kept_duration, filler_spans, remap_words, silences, speech_gaps, select_cuts, to_output, with_flash_forward, zoom_expr, zoom_peaks
@@ -59,9 +61,15 @@ from .llm_pass import PASS_BUDGET_SEC, PassResult, Proposal, Proposer, mix, run_
 from .variety import HORIZON, min_gap_for, pick_distinct, picture_hash
 from .windows import fits, pick_spread, pick_windows
 
-# Hand-set; the learned ranker replaces these later. The timeline signals (timeline.py) are computed only when their
-# weight is above 0; their defaults come from the U2 check against the labelled tuning moments.
-WEIGHTS = {"chat_motion": 1.0, "audio": 0.7, "audio_flux": 0.35, "audio_bursts": 0.35, "scene": 0.0}
+# Hand-set; the learned ranker replaces these later. The timeline signals (timeline.py) and the named
+# sound events (sound_events.py) are computed only when their weight is above 0. The U2 defaults come from
+# the check against the labelled tuning moments. Each sound event stays at 0 until that class is measured.
+# HUD OCR (#202): observation only until eval/labels-hud-ocr.csv ≥ 0.9 — weights stay 0.
+WEIGHTS = {"chat_motion": 1.0, "audio": 0.7, "audio_flux": 0.35, "audio_bursts": 0.35, "scene": 0.0,
+           "hud_killfeed": 0.0, "hud_banner": 0.0,
+           # What is on screen (visual.action_values, CLIP): 0 until measured on the labels, like the two above.
+           "visual_action": 0.0,
+           **{name: 0.0 for name in SOUND_EVENTS}}
 TRANSCRIPT_BONUS = 0.15                        # max re-rank bonus from exclamation phrases
 PAD = 4.0                                      # seconds of audio transcribed either side of a candidate
 JUDGE_PAD = 15.0                               # ... when a judge chooses the cut: room to grow a 30 s window to 60 s
@@ -74,6 +82,11 @@ SILENT_DB = -90.0                             # the level given to seconds outsi
 JUDGE_WEIGHT = 0.75                           # final rank = 0.75 * judge score + 0.25 * signal strength
 JUDGE_FLOOR = 20                              # judge scores below this are junk (menus, intro cards, dead air)
 JUDGE_THREADS = 4
+# How many frames of each candidate the judge is shown, evenly spread over it in time order (odd, so the middle
+# frame every other step uses is one of them). One frame cannot show a chase, a fight or a kill; three show what
+# changes on screen. The worker sets it from JUDGE_FRAMES.
+JUDGE_FRAMES = 3
+JUDGE_FRAME_CHOICES = (1, 3, 5)
 # (U4) Automatic discovery (a `duration` and no `limit`): a moment becomes a clip only when the judge rates it at
 # least this; there is no quota, so a long video gets as many clips as it has moments this good (at most MAX_CLIPS).
 # The prompt anchors an ordinary clip at 50, so 40 keeps ordinary-or-better moments. Not tuned yet: tune it on the
@@ -97,6 +110,7 @@ class PipelineOptions:
     aspect: str = "9:16"          # 9:16 | 4:5 | 1:1 | 16:9 (used when vertical/reframing is on)
     max_side: int | None = None   # plan resolution cap: short side in pixels
     chat_region: str = "none"     # "none" or a key of CHAT_REGIONS
+    chat_motion_sample: str = "dense"  # dense|sparse|coarse|lite — see signals.CHAT_MOTION_SAMPLES
     zoom: float = 1.0
     captions: bool = True
     caption_font: str = "DejaVu Sans"
@@ -133,6 +147,9 @@ class PipelineOptions:
     caption_display: str = "original"     # original | translation | both (recorded: burned captions are the original)
     # (render, agent B)
     render: str = "full"                  # full | preview (fast and small) | none (no video: times, copy, thumbnail)
+    # (render, Wave B1) how many clip encodes may run at once. 1 = previous serial behaviour (default).
+    # Cap is applied against the number of chosen clips; progress and on_clip stay serial under a lock.
+    render_workers: int = 1
     hook_style: str = "serious"           # the tone the judge writes the hook in (render_options.HookStyle)
     hook_position: str = "beginning"      # beginning | end: where the burned hook shows
     hook_duration_ms: int | None = None   # how long it shows; None = 2.5 s
@@ -140,6 +157,8 @@ class PipelineOptions:
     score_weights: dict | None = None     # the game's weights for the five sub-scores (ranking.py); None: equal
     score_weights_version: str = EQUAL    # ... and their name, recorded on every clip they ranked
     moment_layout: bool = False           # auto: draw each moment for what it shows (PROVISIONAL; off: one layout)
+    judge_frames: int = JUDGE_FRAMES      # frames of each candidate the judge is shown: 1, 3 or 5 (the worker sets it)
+    observe_hud_ocr: bool = False         # #202: run HUD OCR for logs/eval only; never ranks while weights stay 0
 
 
 @dataclass
@@ -238,7 +257,9 @@ def run_pipeline(input_path: Path, options: PipelineOptions, out_dir: Path,
                  on_clip: Callable[[ClipResult], None] | None = None,
                  on_moments: Callable[[list[Moment]], None] | None = None,
                  proposer: Proposer | None = None,
-                 hook_writer: hook_lines.Writer | None = None) -> list[ClipResult]:
+                 hook_writer: hook_lines.Writer | None = None,
+                 on_signals: Callable[[dict[str, np.ndarray], int], None] | None = None,
+                 visual_action: Callable[[], list[float] | None] | None = None) -> list[ClipResult]:
     """`timer`, when given, receives how long each stage took and how much work it did (see timing.py).
     `transcript` (heard.Heard) is what earlier jobs transcribed of this recording: candidates it covers are read
     from it instead of transcribed again (the rough pass from any model, captions only from the caption model's
@@ -251,7 +272,15 @@ def run_pipeline(input_path: Path, options: PipelineOptions, out_dir: Path,
     `proposer` (llm_pass.Proposer, used only with a `judge`) reads the whole transcript in chunks and proposes
     moments for the judge (U3). It runs only when `transcript` covers the whole analysed part.
     `hook_writer` (hooks.Writer, U4) rewrites a hook that repeats an earlier clip's; without it a repeat is replaced
-    by one of the clip's titles or its own best line."""
+    by one of the clip's titles or its own best line.
+    `on_signals` is called once, before any candidate is picked, with the per-second series every computed signal
+    produced (each scaled so its typical peaks are about 1, at most 1.5, before its weight) and the source second
+    of index 0. It is how a signal is measured
+    against the owner's labels (scripts/fit_signal_weights.py); the pipeline's own result does not depend on it.
+    `visual_action` returns, per second of the whole source, how much the picture looks like game action
+    (visual.action_values over the upload's visual index; the caller owns the index and the CLIP model). It is
+    called only when the `visual_action` weight is above 0, and a failure there is not fatal: the job goes on
+    without that signal."""
     progress = progress_cb or (lambda stage, pct: None)
     timer = timer or Timer()
     t_begin = time.monotonic()
@@ -294,7 +323,8 @@ def run_pipeline(input_path: Path, options: PipelineOptions, out_dir: Path,
     if options.chat_region != "none":
         progress("chat_motion", 5)
         with timer.stage("chat_motion"):
-            motion = onscreen_chat_motion(input_path, options.chat_region, deadline, **part)
+            motion = onscreen_chat_motion(input_path, options.chat_region, deadline, **part,
+                                          sample=options.chat_motion_sample)
         if motion:
             floor = max(float(np.std(motion)) * 0.1, 1e-6)
             series["chat_motion"] = normalise(baseline_z(motion, floor=floor), n, shift=CHAT_LAG)
@@ -325,6 +355,57 @@ def run_pipeline(input_path: Path, options: PipelineOptions, out_dir: Path,
     if weights.get("scene", 0) > 0:
         with timer.stage("scene"):
             series["scene"] = _scored(scene_changes(input_path, deadline, **part), n)
+    # What is on screen: the caller's CLIP index. Weight 0 never calls it, so the default job never embeds a frame.
+    if weights.get("visual_action", 0) > 0 and visual_action is not None:
+        seen = None
+        try:
+            with timer.stage("visual_action"):
+                seen = visual_action()
+        except PipelineTimeout:
+            raise
+        except Exception:                 # a model that fails to load must not fail every clip job
+            log.warning("visual_action has a weight but could not be computed; ignoring it for this job")
+            timer.count("visual_action_unavailable")
+        if seen:
+            series["visual_action"] = _scored(list(seen)[base:base + n], n)
+    # Named sounds are a separate model. Weight 0 skips the call, so the default job never loads it.
+    active_sounds = [name for name in SOUND_EVENTS if weights.get(name, 0) > 0]
+    if active_sounds and info.has_audio:
+        raw = None
+        try:
+            with timer.stage("sound_events"):
+                if audio is not None:
+                    raw = score_sound_events(audio, **part)
+                else:
+                    dest = out_dir / "sound-events.wav"
+                    try:
+                        extract_wav(input_path, float(base) if ranged else 0.0,
+                                    span if ranged else info.duration, dest, deadline)
+                        raw = score_sound_events(dest)
+                    finally:
+                        dest.unlink(missing_ok=True)
+        except PipelineError as e:
+            # A weight was set for a sound event on a server without the detector (SIGNAL_WEIGHTS makes that one
+            # setting away): the job goes on without those signals instead of failing every clip job.
+            if e.code != "sound_events_unavailable":
+                raise
+            log.warning("sound events have a weight but the detector is unavailable; ignoring them for this job")
+            timer.count("sound_events_unavailable")
+        for name in active_sounds if raw is not None else []:
+            series[name] = _scored(list(raw.get(name) or []), n)
+    # HUD OCR (#202): computed only when a hud_* weight is above 0, or when observe_hud_ocr is on for logs/eval.
+    # Default weights are 0, so ranking never decodes HUD frames (timeline.py rule).
+    hud_events = []
+    hud_live = any(weights.get(k, 0) > 0 for k in TIMELINE_HUD)
+    if hud_live or options.observe_hud_ocr:
+        from .screen_text import read_hud, series_from_events
+        with timer.stage("hud_ocr"):
+            hud_events = read_hud(input_path, _template_game(options.template), t0, t1,
+                                  width=info.width, height=info.height, deadline=deadline)
+        if hud_live:
+            for name, vals in series_from_events(hud_events, n, base).items():
+                if weights.get(name, 0) > 0:
+                    series[name] = _scored(vals, n)
     if not series:
         raise PipelineError("no_signal", "This video has no audio track and no chat region was set, "
                                          "so there is nothing to score moments with.")
@@ -332,6 +413,8 @@ def run_pipeline(input_path: Path, options: PipelineOptions, out_dir: Path,
     total = np.zeros(n)
     for name, vals in series.items():
         total += weights[name] * vals
+    if on_signals is not None:
+        on_signals({name: np.array(vals, dtype=float) for name, vals in series.items()}, base)
 
     # 2. Candidate windows. Over-generate when we can re-rank with the transcript.
     use_asr = transcriber is not None and info.has_audio
@@ -400,6 +483,7 @@ def run_pipeline(input_path: Path, options: PipelineOptions, out_dir: Path,
         made = _transcribe(c, i, rough, input_path, t1, out_dir, deadline, pad=pad, audio=audio, floor=t0,
                            heard=heard, any_model=second_pass, timed=timer.stage("transcribe_rough"))
         if made:
+            timer.count("transcript_transcribed")
             timer.count("transcribed_rough_sec", round(c.end - c.start + 2 * pad, 1))
         else:
             timer.count("transcript_reused")
@@ -442,7 +526,8 @@ def run_pipeline(input_path: Path, options: PipelineOptions, out_dir: Path,
                         timer, limits=cut_limits, floor=t0, every=every,
                         quality_floor=options.quality_floor,
                         weights=(options.score_weights, options.score_weights_version),
-                        timeline=lambda c: _timeline(series, c.offset, c.end + JUDGE_PAD, base))
+                        timeline=lambda c: _timeline(series, c.offset, c.end + JUDGE_PAD, base),
+                        frames=options.judge_frames)
         if not ranked:      # (U4) automatic discovery found no moment over the quality floor: a refunded failure
             raise PipelineError("no_moments", "No moment in this video reached the quality bar for a clip.")
     # Without the new options this is max_clips over the whole video, as before. A long list is spread by how
@@ -459,6 +544,11 @@ def run_pipeline(input_path: Path, options: PipelineOptions, out_dir: Path,
         if dropped:
             timer.count("repeat_" + reason.split()[1], dropped)
     chosen = sorted(distinct, key=lambda c: c.start)
+    if hud_events:
+        for c in chosen:
+            hits = [e.as_dict() for e in hud_events if c.start <= e.t < c.end]
+            if hits:
+                c.features["scene"] = {**(c.features.get("scene") or {}), "text_events": hits}
     if judge is not None:
         for i, c in enumerate(chosen):
             progress("transcribing", 62 + int(8 * i / len(chosen)))
@@ -466,6 +556,7 @@ def run_pipeline(input_path: Path, options: PipelineOptions, out_dir: Path,
                 made = _transcribe(c, 100 + i, transcriber, input_path, t1, out_dir, deadline, audio=audio,
                                    floor=t0, heard=heard, timed=timer.stage("transcribe_final"))
                 if made:
+                    timer.count("transcript_transcribed")
                     timer.count("transcribed_final_sec", round(c.end - c.start + 2 * PAD, 1))
                 else:
                     timer.count("transcript_reused")
@@ -490,9 +581,16 @@ def run_pipeline(input_path: Path, options: PipelineOptions, out_dir: Path,
 
     # 4. Render, best first: with `on_clip` each clip is handed over the moment it is done, so the strongest
     #    ones can be watched while the rest are still rendering. Clip numbers stay in the order of the video.
+    #    render_workers > 1 runs several encodes at once; progress and on_clip stay serial under a lock so the
+    #    worker's DB hand-off cannot race. Default workers=1 keeps the historical serial, score-ordered hand-off.
+    jobs = list(sorted(enumerate(chosen, 1), key=lambda ic: -ic[1].final))
+    workers = max(1, min(int(options.render_workers or 1), len(jobs) or 1))
+    handoff = threading.Lock()
     results: list[ClipResult] = []
-    for done, (i, c) in enumerate(sorted(enumerate(chosen, 1), key=lambda ic: -ic[1].final)):
-        progress("rendering", 70 + int(28 * done / len(chosen)))
+    handed = [0]
+    first_marked = [False]
+
+    def finish_one(i: int, c) -> ClipResult | None:
         spoken = [(s + c.offset, e + c.offset, w) for s, e, w in c.transcript.words
                   if c.start <= s + c.offset < c.end]                     # source seconds
         segments = [(round(c.start, 3), round(c.end, 3))]
@@ -557,7 +655,7 @@ def run_pipeline(input_path: Path, options: PipelineOptions, out_dir: Path,
                 # One bad encode must not wipe clips already handed over (progressive results).
                 log.warning("skipping clip %s at %.1f-%.1fs: %s %s", i, c.start, c.end, e.code, e.message[:200])
                 timer.count("render_failed")
-                continue
+                return None
         # (U7) The thumbnail is drawn from the source in the clip's layout, so a clip with no video yet has one too.
         thumb = frame = None
         try:
@@ -576,14 +674,38 @@ def run_pipeline(input_path: Path, options: PipelineOptions, out_dir: Path,
         if words:
             caps = out_dir / f"clip-{i}.captions.json"
             caps.write_text(json.dumps({"words": [{"start": s, "end": e, "text": t} for s, e, t in words]}))
-        results.append(ClipResult(start=round(c.start, 3), end=round(c.end, 3), score=round(c.final, 4),
-                                  signals=c.signals, features=c.features, video_path=video,
-                                  thumb_path=thumb, captions_path=caps, meta=c.meta, index=i,
-                                  frame_path=frame))
-        if done == 0:
-            timer.count("first_clip_sec", round(time.monotonic() - t_begin, 1))
-        if on_clip is not None:
-            on_clip(results[-1])
+        return ClipResult(start=round(c.start, 3), end=round(c.end, 3), score=round(c.final, 4),
+                          signals=c.signals, features=c.features, video_path=video,
+                          thumb_path=thumb, captions_path=caps, meta=c.meta, index=i,
+                          frame_path=frame)
+
+    def hand_over(result: ClipResult | None) -> None:
+        if result is None:
+            return
+        with handoff:
+            results.append(result)
+            n = handed[0]
+            handed[0] = n + 1
+            progress("rendering", 70 + int(28 * n / len(jobs)))
+            if not first_marked[0]:
+                first_marked[0] = True
+                timer.count("first_clip_sec", round(time.monotonic() - t_begin, 1))
+            if on_clip is not None:
+                on_clip(result)
+
+    # Enter "rendering" before the first encode so the worker's coarse `timings` bill encode
+    # wall to rendering (main called progress at the top of each serial iteration; B1's
+    # hand_over-only progress ran after finish and left rendering ≈ 0 for a single clip).
+    if jobs:
+        progress("rendering", 70)
+    if workers == 1:
+        for i, c in jobs:
+            hand_over(finish_one(i, c))
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(finish_one, i, c) for i, c in jobs]
+            for fut in as_completed(futs):
+                hand_over(fut.result())
     if chosen and not results:
         raise PipelineError("render_failed",
                             "None of the selected moments could be rendered. Your credits were refunded.")
@@ -855,13 +977,16 @@ def _judge(candidates: list[_Candidate], judge: Judge, src: Path, out_dir: Path,
            duration: float = float("inf"), focus: str | None = None, timer: Timer | None = None,
            limits: tuple[float, float] | None = None, floor: float = 0.0, every: bool = False,
            quality_floor: int = QUALITY_FLOOR, weights: tuple[dict | None, str] = (None, EQUAL),
-           timeline=None) -> list[_Candidate]:
+           timeline=None, frames: int = JUDGE_FRAMES) -> list[_Candidate]:
     """Rate every candidate, drop the junk, and return them best first. The judge may also choose each clip's cut:
     15-60 s, or inside `limits` (told to the judge as `cut_range`, whole seconds).
     `every`: the caller returns all of them, not a top N, so only moments the judge rated at or above its floor
     count, and with it the clip count is not a quota: only moments rated at least `quality_floor` are kept;
     moments it failed to rate are used only when it rated none at all.
-    `timeline(c)`: the signal peaks inside the candidate's transcript, sent to the judge (see _timeline)."""
+    `timeline(c)`: the signal peaks inside the candidate's transcript, sent to the judge (see _timeline).
+    `frames`: how many frames of each candidate the judge is shown (JUDGE_FRAME_CHOICES; anything else counts as 1).
+    The judge's `frame` argument is always the middle one; with more than one, all of them ride in its context as
+    `frames`: [(time mark on the transcript's marks, path), ...] in time order."""
     timer = timer or Timer()
     progress("judging", 60)
     # A candidate flagged as a standby screen (U2: BRB, intro card, empty chair, menu) is never judged or kept.
@@ -873,12 +998,31 @@ def _judge(candidates: list[_Candidate], judge: Judge, src: Path, out_dir: Path,
         candidates = [c for c in candidates if c.features.get("standby") is not True]
         if not candidates:
             raise PipelineError("no_moments", "No stand-out moments were found in this video.")
-    with timer.stage("judge_frames"):
-        frames = [_frame(src, (c.start + c.end) / 2, out_dir / f"cand{i}.jpg", deadline) for i, c in enumerate(candidates)]
+    per = frames if frames in JUDGE_FRAME_CHOICES else 1
+    middle = per // 2
+
+    def shot(job: tuple[int, int]) -> Path | None:
+        i, k = job
+        c = candidates[i]
+        # The middle frame keeps the name it always had (cand<i>.jpg); the others sit beside it.
+        name = f"cand{i}.jpg" if k == middle else f"cand{i}_{k}.jpg"
+        return _frame(src, c.start + (k + 0.5) / per * (c.end - c.start), out_dir / name, deadline)
+
+    with timer.stage("judge_frames"), ThreadPoolExecutor(JUDGE_THREADS) as pool:
+        jobs = [(i, k) for i in range(len(candidates)) for k in range(per)]
+        shots = dict(zip(jobs, pool.map(shot, jobs)))           # in parallel: one seek and one frame each
+        frames = [shots[(i, middle)] for i in range(len(candidates))]
         for c, f in zip(candidates, frames):      # what the moment looks like, for the same-screen test (variety.py)
             seen = picture_hash(f)
             if seen is not None:
                 c.features["picture"] = f"{seen:016x}"
+    timer.count("judge_frames", sum(1 for f in shots.values() if f))
+
+    def shown(i: int) -> list[tuple[float, Path]]:
+        """Candidate i's frames in time order, each with its time mark on the transcript's marks."""
+        c = candidates[i]
+        return [(round(c.start + (k + 0.5) / per * (c.end - c.start) - c.offset, 1), shots[(i, k)])
+                for k in range(per) if shots[(i, k)]]
 
     def rate(i: int):
         c = candidates[i]
@@ -889,13 +1033,14 @@ def _judge(candidates: list[_Candidate], judge: Judge, src: Path, out_dir: Path,
                                        "window": (round(c.start - c.offset, 1), round(c.end - c.offset, 1)),
                                        **({"cut_range": (math.ceil(limits[0]), math.floor(limits[1]))} if limits else {}),
                                        **({"timeline": timeline(c)} if timeline is not None else {}),
+                                       **({"frames": shown(i)} if per > 1 and len(shown(i)) > 1 else {}),
                                        **({"focus": focus} if focus else {}),
                                        **({"standby": c.features["standby_share"]} if c.features.get("standby_share") else {})})
 
     with timer.stage("judge_ai"), ThreadPoolExecutor(JUDGE_THREADS) as pool:
         metas = list(pool.map(rate, range(len(candidates))))
     timer.count("judged", sum(1 for m in metas if m))
-    for f in frames:
+    for f in shots.values():
         if f:
             f.unlink(missing_ok=True)
     top = max((c.final for c in candidates), default=1.0) or 1.0
