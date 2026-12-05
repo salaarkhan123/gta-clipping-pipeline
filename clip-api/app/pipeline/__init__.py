@@ -67,6 +67,8 @@ from .windows import fits, pick_spread, pick_windows
 # HUD OCR (#202): observation only until eval/labels-hud-ocr.csv ≥ 0.9 — weights stay 0.
 WEIGHTS = {"chat_motion": 1.0, "audio": 0.7, "audio_flux": 0.35, "audio_bursts": 0.35, "scene": 0.0,
            "hud_killfeed": 0.0, "hud_banner": 0.0,
+           # What is on screen (visual.action_values, CLIP): 0 until measured on the labels, like the two above.
+           "visual_action": 0.0,
            **{name: 0.0 for name in SOUND_EVENTS}}
 TRANSCRIPT_BONUS = 0.15                        # max re-rank bonus from exclamation phrases
 PAD = 4.0                                      # seconds of audio transcribed either side of a candidate
@@ -250,7 +252,8 @@ def run_pipeline(input_path: Path, options: PipelineOptions, out_dir: Path,
                  on_moments: Callable[[list[Moment]], None] | None = None,
                  proposer: Proposer | None = None,
                  hook_writer: hook_lines.Writer | None = None,
-                 on_signals: Callable[[dict[str, np.ndarray], int], None] | None = None) -> list[ClipResult]:
+                 on_signals: Callable[[dict[str, np.ndarray], int], None] | None = None,
+                 visual_action: Callable[[], list[float] | None] | None = None) -> list[ClipResult]:
     """`timer`, when given, receives how long each stage took and how much work it did (see timing.py).
     `transcript` (heard.Heard) is what earlier jobs transcribed of this recording: candidates it covers are read
     from it instead of transcribed again (the rough pass from any model, captions only from the caption model's
@@ -267,7 +270,11 @@ def run_pipeline(input_path: Path, options: PipelineOptions, out_dir: Path,
     `on_signals` is called once, before any candidate is picked, with the per-second series every computed signal
     produced (each scaled so its typical peaks are about 1, at most 1.5, before its weight) and the source second
     of index 0. It is how a signal is measured
-    against the owner's labels (scripts/fit_signal_weights.py); the pipeline's own result does not depend on it."""
+    against the owner's labels (scripts/fit_signal_weights.py); the pipeline's own result does not depend on it.
+    `visual_action` returns, per second of the whole source, how much the picture looks like game action
+    (visual.action_values over the upload's visual index; the caller owns the index and the CLIP model). It is
+    called only when the `visual_action` weight is above 0, and a failure there is not fatal: the job goes on
+    without that signal."""
     progress = progress_cb or (lambda stage, pct: None)
     timer = timer or Timer()
     t_begin = time.monotonic()
@@ -342,6 +349,19 @@ def run_pipeline(input_path: Path, options: PipelineOptions, out_dir: Path,
     if weights.get("scene", 0) > 0:
         with timer.stage("scene"):
             series["scene"] = _scored(scene_changes(input_path, deadline, **part), n)
+    # What is on screen: the caller's CLIP index. Weight 0 never calls it, so the default job never embeds a frame.
+    if weights.get("visual_action", 0) > 0 and visual_action is not None:
+        seen = None
+        try:
+            with timer.stage("visual_action"):
+                seen = visual_action()
+        except PipelineTimeout:
+            raise
+        except Exception:                 # a model that fails to load must not fail every clip job
+            log.warning("visual_action has a weight but could not be computed; ignoring it for this job")
+            timer.count("visual_action_unavailable")
+        if seen:
+            series["visual_action"] = _scored(list(seen)[base:base + n], n)
     # Named sounds are a separate model. Weight 0 skips the call, so the default job never loads it.
     active_sounds = [name for name in SOUND_EVENTS if weights.get(name, 0) > 0]
     if active_sounds and info.has_audio:

@@ -120,6 +120,12 @@ transcript tools). How to confirm a hit on a re-run: [docs/transcript-reuse.md](
   `scripts/fit_signal_weights.py` (eval/README.md, "Fitting the signal weights"), never by feel: a signal with a
   weight is computed on every job, so a sound-event weight needs TensorFlow and the YAMNet model on the worker.
   Without them the job goes on without those signals and its counts show `sound_events_unavailable`.
+  - `visual_action` is the picture signal: how much more each second looks like game action (a chase, a fight,
+    a kill, a reaction on camera) than like a menu, lobby or idle screen, from the upload's CLIP index (the one
+    Video Finder's visual search stores, so whichever job comes first builds it once). It needs `VISUAL_SEARCH=true`
+    (the CLIP model is already in the image). With a weight, the first clip job on an upload embeds one frame
+    every 2 seconds, which adds minutes on a long video on CPU: read the `visual_action` stage in a job's
+    timings before leaving it on. It is zero-shot and unmeasured on real footage; the default weight is 0.
 - Repeats (no setting): two candidates on the same screen (a lobby, a respawn or starting-soon screen, a loop) are
   one moment and only the better is kept; off in a video whose frames all look alike (a fixed camera). Job counts
   `repeat_picture`, `repeat_topic`, `repeat_speech` say how many candidates were dropped as repeats.

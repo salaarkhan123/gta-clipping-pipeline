@@ -7,7 +7,8 @@ Usage: python scripts/fit_signal_weights.py <labels-v2.csv> <vod>=<video or seri
 
 <video> is the recording itself (kept outside the repo, see eval/README.md). The signals are measured on it once,
 with no AI and no rendering, and kept in --cache as <vod>.npz, so a second fit takes seconds. A signal whose
-detector is not installed on this machine (the sound events without TensorFlow) is listed as not measured.
+detector is not installed on this machine (the sound events without TensorFlow, the picture signal without the
+CLIP model) is listed as not measured.
 
 What it prints, for the tuning videos pooled:
 - per signal: how many seconds it is above zero, the chance that a good moment (rated 2 or 3) scores higher on it
@@ -57,7 +58,21 @@ class Stop(Exception):
     """Raised from on_signals: the series are all this script needs from the pipeline."""
 
 
-def measure(video: Path, chat_region: str = "none") -> tuple[dict[str, np.ndarray], list[str]]:
+def screen(video: Path, embedder):
+    """The provider run_pipeline calls for the visual_action signal: builds the video's CLIP index here (nothing is
+    stored) and scores it. `embedder`: the CLIP model (visual.FastembedClip); a model that cannot load raises, and
+    the pipeline then goes on without the signal, which is reported as not measured."""
+    from app.pipeline.ff import probe
+    from app.pipeline.visual import action_values, build_visual_index
+
+    def provider():
+        info = probe(video)
+        emb, step = build_visual_index(video, info, embedder)
+        return action_values(emb, step, embedder, int(info.duration) + 1)
+    return provider
+
+
+def measure(video: Path, chat_region: str = "none", embedder=None) -> tuple[dict[str, np.ndarray], list[str]]:
     """Every signal's per-second series for one recording (as the pipeline scales them: typical peaks about 1), and
     the signals that could not be measured here. Runs the pipeline up to the point where the signals exist: no
     transcription, no AI, no rendering."""
@@ -70,10 +85,13 @@ def measure(video: Path, chat_region: str = "none") -> tuple[dict[str, np.ndarra
 
     # Every weight above zero, so every signal is computed: the values only switch signals on, the series are raw.
     every = {name: (w if w > 0 else 0.01) for name, w in WEIGHTS.items()}
+    if embedder is None:
+        from app.pipeline.visual import FastembedClip
+        embedder = FastembedClip()                    # loads on first use; without the model the signal is skipped
     with tempfile.TemporaryDirectory() as tmp:
         try:
             run_pipeline(video, PipelineOptions(duration="0-90", weights=every, chat_region=chat_region), Path(tmp),
-                         on_signals=keep)
+                         on_signals=keep, visual_action=screen(video, embedder))
         except Stop:
             pass
         except PipelineError as e:

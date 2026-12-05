@@ -174,7 +174,7 @@ one `game` and one `held_out` per video; unique ids; two rated rows of one video
 
 Which signals find good moments is measured, not guessed. `pipeline.WEIGHTS` has a weight per signal; the sound
 events (gunshot, explosion, siren, crash, scream, laughter), the HUD text and the scene cuts ship at 0 until this
-says they help.
+says they help. So does the picture signal, `visual_action` (CLIP: does the screen look like action or like a menu).
 
 ```bash
 python scripts/fit_signal_weights.py eval/labels-v2.csv \
@@ -195,7 +195,9 @@ videos:
 
 and the current weights against the fitted ones (hits, misses, unrated, 3s found). The held-out video gets totals
 only, with the weights already fixed. A signal whose detector is not installed is listed as not measured: the sound
-events need TensorFlow and the YAMNet model on the machine that runs this.
+events need TensorFlow and the YAMNet model on the machine that runs this. The picture signal needs the CLIP
+model (fastembed downloads it on first use) and embeds a frame every 2 seconds, so the first measurement of a
+2-hour video takes a while; `--cache` keeps it.
 
 Rules it keeps:
 - under 30 rated moments on the tuning videos (`--min-rated`): it reports and fits nothing;

@@ -184,7 +184,11 @@ def test_on_signals_gets_every_computed_series_once_before_anything_is_picked(th
 
 def test_measure_runs_no_transcription_and_no_render_and_names_what_is_missing(three_bursts, monkeypatch):  # noqa: F811
     monkeypatch.setattr(pipeline, "render_clip", lambda *a, **k: (_ for _ in ()).throw(AssertionError("rendered")))
-    series, missing = fw.measure(three_bursts)
+    class NoModel:                                               # the CLIP model is never downloaded in a test
+        def embed_images(self, frames):
+            raise RuntimeError("no model")
+        embed_text = embed_images
+    series, missing = fw.measure(three_bursts, embedder=NoModel())
     assert {"audio", "audio_flux", "audio_bursts", "scene"} <= set(series)
     assert set(missing) >= set(EVENTS)                           # no TensorFlow here: not measured, and said so
     assert "chat_motion" not in missing                          # needs a chat region: never listed as a missing detector
