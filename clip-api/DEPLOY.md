@@ -437,6 +437,16 @@ every admin account when it is empty. A report changes no content.
 - Make an account an admin (its website login can then read `/v1/admin/trust/cases`):
   `docker compose exec -T api python scripts/admin.py make-admin you@yourdomain.com` (`revoke-admin` undoes it).
   API keys never reach admin routes, even an admin's.
+- **Admin MFA (SEC-004):** with `ADMIN_MFA_REQUIRED=true` (required when `ENV=prod`), enroll TOTP before
+  admin routes work: `docker compose exec -T api python scripts/admin.py enroll-mfa you@yourdomain.com`
+  (prints the secret once; `reset-mfa` rotates). The website/API then calls `POST /v1/auth/mfa/verify` with a
+  code; the returned session carries a short-lived `amfa` claim (`ADMIN_MFA_TTL_SEC`, default 15 minutes).
+- **Proxy trust (SEC-003):** uvicorn trusts `X-Forwarded-*` only from `FORWARDED_ALLOW_IPS` (Docker private
+  CIDRs by default). Do not publish the API port; only Caddy should reach it.
+- **Worker isolation (SEC-005 residual):** the worker drops capabilities, has `no-new-privileges`, CPU/mem
+  caps, and does not receive Stripe/email secrets. It still shares the `data` volume and DB role with the API;
+  full media sandboxing (gVisor/Firecracker/separate host) is a follow-on infra ticket. Keep `yt-dlp` pinned
+  and review its options on every upgrade.
 - Limits: `TRUST_REPORTS_PER_IP_PER_HOUR` (5), `TRUST_REPORTS_PER_IP_PER_DAY` (20),
   `TRUST_REPORTS_PER_EMAIL_PER_DAY` (3); 32 KB per report.
 - Decide with `POST /v1/admin/trust/cases/{reference}/decisions {"action": ...}`. Each decision is one event in
@@ -448,7 +458,7 @@ every admin account when it is empty. A report changes no content.
   - `withdraw`, or `restore` after a counter-notice, cancels the case's strikes.
   - `delete_content`: removes the files, only on a case already decided `remove`.
   - `terminate {account_id, note}`: suspends an account at once for a serious violation.
-- Links handed out before a `disable` keep working until they expire (`SIGNED_URL_TTL_SEC`, 1 hour).
+- Links handed out before a `disable` keep working until they expire (`SIGNED_URL_TTL_SEC`, default 30 minutes).
 - The reported user sees their cases at `GET /v1/trust/my-cases`, without the claimant's contact details. They can
   send a counter-notice there; a copy goes to the claimant, and the admin decides on `restore` after 10 business
   days.
@@ -460,9 +470,8 @@ counts by hand, and the top three are approved by an admin. The rules are in `ap
 on `/league/` is in `app/league_rules.py`.
 
 - Migration order. The league tables are revisions `0012_league` and `0013_league_hide`, which follow `0011`.
-  The security PR #274 adds its own `0012` (admin MFA), also on `0011`. Whichever merges second must set its
-  first revision's `down_revision` to the other branch's newest revision (`0012_league` is already on main, so
-  #274's `0012` must revise the league's newest revision on main), or Alembic finds two heads and `deploy.sh` stops before the restart. Check with
+  The admin MFA column (security PR #274) was written as `0012` on `0011` too, which gave Alembic two heads; it
+  is now `0014_admin_mfa` and follows `0013_league_hide`, so there is one head. Check with
   `python scripts/check_migrations.py --versions app/migrations/versions --current <live revision>` before a deploy.
 - Run it from `/dashboard/admin/league/`, signed in as an admin account (`scripts/admin.py make-admin`).
   A new competition is a draft only admins see. "Open to the public" publishes it.

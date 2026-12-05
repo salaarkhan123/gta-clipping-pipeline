@@ -157,7 +157,12 @@ def test_settings_local_by_default_and_production_refuses_a_half_configured_host
                  transcription_api_key=KEY, transcription_api_model="whisper-large-v3-turbo")
     assert s.transcription_api == HostedApi("https://stt.test/v1", KEY, "whisper-large-v3-turbo", 4)
     prod = dict(env="prod", secret_key="x" * 40, database_url="postgresql+psycopg://u:p@db/clip", auto_verify_email=False,
-                email_provider="resend", resend_api_key="re_test")
+                email_provider="resend", resend_api_key="re_test",
+                # what production also requires since the security remediation (#274): admin MFA, object storage,
+                # and a Stripe pair that is both set or both empty
+                admin_mfa_required=True, storage_backend="s3", s3_bucket="clips", s3_access_key_id="id",
+                s3_secret_access_key="secret", s3_endpoint_url="https://example.r2.cloudflarestorage.com",
+                stripe_secret_key="", stripe_webhook_secret="")
     Settings(**prod).check_production()                                                   # local: nothing more to set
     with pytest.raises(RuntimeError, match="TRANSCRIPTION_API_KEY is not set") as e:
         Settings(**prod, transcription_provider="whisper_api", transcription_api_url="https://stt.test/v1",
