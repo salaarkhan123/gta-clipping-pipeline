@@ -113,6 +113,13 @@ transcript tools). How to confirm a hit on a re-run: [docs/transcript-reuse.md](
   which fits on the owner's labels (tuning videos only, at least 30 rated clips per game) and prints each
   sub-score's rank correlation and precision@k against them. A clip records which weights ranked it
   (`features.rank_weights`, `features.rank_score`).
+- `SIGNAL_WEIGHTS` (default empty): the server's weights for the moment signals, as JSON `{"<signal>": weight}`
+  with weights from 0 to 5, over the hand-set defaults in `app/pipeline/__init__.py` (`WEIGHTS`). Example:
+  `{"gunshot": 0.5, "laughter": 0.25}`. A template's own weights still win for the signals it names. Unknown
+  signals and bad numbers are ignored with a log line; a bad setting never fails a job. Fill it from
+  `scripts/fit_signal_weights.py` (eval/README.md, "Fitting the signal weights"), never by feel: a signal with a
+  weight is computed on every job, so a sound-event weight needs TensorFlow and the YAMNet model on the worker.
+  Without them the job goes on without those signals and its counts show `sound_events_unavailable`.
 - Repeats (no setting): two candidates on the same screen (a lobby, a respawn or starting-soon screen, a loop) are
   one moment and only the better is kept; off in a video whose frames all look alike (a fixed camera). Job counts
   `repeat_picture`, `repeat_topic`, `repeat_speech` say how many candidates were dropped as repeats.

@@ -139,6 +139,11 @@ class Settings(BaseSettings):
     # "payoff": n, "clarity": n, "emotion": n, "pacing": n}}. Empty: every game ranks by the plain mean. Fill it from
     # scripts/fit_score_weights.py, which fits on the owner's labels (tuning videos only).
     score_weights: str = ""
+    # The server's weights for the moment signals, over the pipeline's hand-set defaults (pipeline.WEIGHTS): JSON
+    # {"<signal>": weight 0 to 5}, e.g. {"gunshot": 0.5, "laughter": 0.25}. Empty: the defaults. A template's own
+    # weights still win for the signals it names. This is how a signal that ships at 0 (sound events, HUD text) is
+    # turned on without a code change, after scripts/fit_signal_weights.py measured it on the owner's labels.
+    signal_weights: str = ""
 
     # Premium AI thumbnails (#140, paid; owner OK 2026-11-17). Off until real provider testing and a quality check
     # are done: off, the premium routes answer 404 `premium_thumbnails_off` and /v1/options does not list them. The

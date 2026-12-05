@@ -249,7 +249,8 @@ def run_pipeline(input_path: Path, options: PipelineOptions, out_dir: Path,
                  on_clip: Callable[[ClipResult], None] | None = None,
                  on_moments: Callable[[list[Moment]], None] | None = None,
                  proposer: Proposer | None = None,
-                 hook_writer: hook_lines.Writer | None = None) -> list[ClipResult]:
+                 hook_writer: hook_lines.Writer | None = None,
+                 on_signals: Callable[[dict[str, np.ndarray], int], None] | None = None) -> list[ClipResult]:
     """`timer`, when given, receives how long each stage took and how much work it did (see timing.py).
     `transcript` (heard.Heard) is what earlier jobs transcribed of this recording: candidates it covers are read
     from it instead of transcribed again (the rough pass from any model, captions only from the caption model's
@@ -262,7 +263,11 @@ def run_pipeline(input_path: Path, options: PipelineOptions, out_dir: Path,
     `proposer` (llm_pass.Proposer, used only with a `judge`) reads the whole transcript in chunks and proposes
     moments for the judge (U3). It runs only when `transcript` covers the whole analysed part.
     `hook_writer` (hooks.Writer, U4) rewrites a hook that repeats an earlier clip's; without it a repeat is replaced
-    by one of the clip's titles or its own best line."""
+    by one of the clip's titles or its own best line.
+    `on_signals` is called once, before any candidate is picked, with the per-second series every computed signal
+    produced (each scaled so its typical peaks are about 1, at most 1.5, before its weight) and the source second
+    of index 0. It is how a signal is measured
+    against the owner's labels (scripts/fit_signal_weights.py); the pipeline's own result does not depend on it."""
     progress = progress_cb or (lambda stage, pct: None)
     timer = timer or Timer()
     t_begin = time.monotonic()
@@ -340,18 +345,27 @@ def run_pipeline(input_path: Path, options: PipelineOptions, out_dir: Path,
     # Named sounds are a separate model. Weight 0 skips the call, so the default job never loads it.
     active_sounds = [name for name in SOUND_EVENTS if weights.get(name, 0) > 0]
     if active_sounds and info.has_audio:
-        with timer.stage("sound_events"):
-            if audio is not None:
-                raw = score_sound_events(audio, **part)
-            else:
-                dest = out_dir / "sound-events.wav"
-                try:
-                    extract_wav(input_path, float(base) if ranged else 0.0,
-                                span if ranged else info.duration, dest, deadline)
-                    raw = score_sound_events(dest)
-                finally:
-                    dest.unlink(missing_ok=True)
-        for name in active_sounds:
+        raw = None
+        try:
+            with timer.stage("sound_events"):
+                if audio is not None:
+                    raw = score_sound_events(audio, **part)
+                else:
+                    dest = out_dir / "sound-events.wav"
+                    try:
+                        extract_wav(input_path, float(base) if ranged else 0.0,
+                                    span if ranged else info.duration, dest, deadline)
+                        raw = score_sound_events(dest)
+                    finally:
+                        dest.unlink(missing_ok=True)
+        except PipelineError as e:
+            # A weight was set for a sound event on a server without the detector (SIGNAL_WEIGHTS makes that one
+            # setting away): the job goes on without those signals instead of failing every clip job.
+            if e.code != "sound_events_unavailable":
+                raise
+            log.warning("sound events have a weight but the detector is unavailable; ignoring them for this job")
+            timer.count("sound_events_unavailable")
+        for name in active_sounds if raw is not None else []:
             series[name] = _scored(list(raw.get(name) or []), n)
     # HUD OCR (#202): computed only when a hud_* weight is above 0, or when observe_hud_ocr is on for logs/eval.
     # Default weights are 0, so ranking never decodes HUD frames (timeline.py rule).
@@ -373,6 +387,8 @@ def run_pipeline(input_path: Path, options: PipelineOptions, out_dir: Path,
     total = np.zeros(n)
     for name, vals in series.items():
         total += weights[name] * vals
+    if on_signals is not None:
+        on_signals({name: np.array(vals, dtype=float) for name, vals in series.items()}, base)
 
     # 2. Candidate windows. Over-generate when we can re-rank with the transcript.
     use_asr = transcriber is not None and info.has_audio

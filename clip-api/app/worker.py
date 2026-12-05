@@ -179,6 +179,29 @@ def save_parts(storage, upload_id: str, heard: Heard, work: Path) -> None:
         log.exception("could not keep the transcript pieces of %s", upload_id)
 
 
+def signal_weights(configured: str) -> dict[str, float]:
+    """The server's weights for the moment signals from SIGNAL_WEIGHTS: {signal: weight}, only signals the pipeline
+    knows and only numbers from 0 to 5. Empty when nothing is configured or the setting is unreadable (the
+    pipeline's own defaults then apply; a bad setting never fails a job)."""
+    from .pipeline import WEIGHTS
+    if not configured.strip():
+        return {}
+    try:
+        table = json.loads(configured)
+    except ValueError:
+        table = None
+    if not isinstance(table, dict):
+        log.warning("SIGNAL_WEIGHTS is not a JSON object; using the default signal weights")
+        return {}
+    out = {}
+    for name, value in table.items():
+        if name not in WEIGHTS or isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 5:
+            log.warning("SIGNAL_WEIGHTS: ignoring %r (an unknown signal, or a weight outside 0 to 5)", str(name)[:40])
+            continue
+        out[name] = float(value)
+    return out
+
+
 def game_weights(template_id: str | None, configured: str) -> tuple[dict | None, str]:
     """The sub-score weights for a job: those of its template's game, else its genre, else the default, from
     SCORE_WEIGHTS. (None, "equal") when nothing is configured, the job has no template, or the setting is unreadable
@@ -518,6 +541,9 @@ def process_job(job_id: str, transcriber: Transcriber | None = None, pipeline=ru
                                    **options)   # (render, agent B; U4 quality floor; per-game rank weights)
             # Wave B1: encode concurrency is an ops knob (RENDER_WORKERS), not a per-job client option.
             opts.render_workers = s.render_workers
+            server_weights = signal_weights(s.signal_weights)
+            if server_weights:      # SIGNAL_WEIGHTS; a template's own weights win for the signals it names
+                opts.weights = {**server_weights, **(opts.weights or {})}
             # The pipeline's judge takes (text, frame, context); the AI client takes (text, context, frame).
             extra = ({"judge": lambda text, frame, ctx: ai.clip_meta(text, {**ctx, **lang_ctx}, frame),
                       "fast_transcriber": indexer} if ai is not None else {})
