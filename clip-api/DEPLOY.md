@@ -70,9 +70,29 @@ transcript tools). How to confirm a hit on a re-run: [docs/transcript-reuse.md](
 
 ## Transcription settings
 
-- `TRANSCRIPTION_PROVIDER=local` (the only provider so far): whole recordings are transcribed by the local Whisper
-  models, in chunks cut at quiet points. Hosted providers are added with their adapters; an unknown name stops the
-  worker at start with a clear message.
+- `TRANSCRIPTION_PROVIDER=local` (the default): whole recordings are transcribed by the local Whisper models, in
+  chunks cut at quiet points. An unknown name, or a hosted provider that is not fully configured, stops the worker
+  at start with a clear message.
+- **Hosted transcription** (`TRANSCRIPTION_PROVIDER=whisper_api`): whole recordings go to a hosted Whisper behind
+  the OpenAI-compatible `POST <TRANSCRIPTION_API_URL>/audio/transcriptions` (`response_format=verbose_json`,
+  `timestamp_granularities[]=word,segment`). Set `TRANSCRIPTION_API_URL` (the https API base, for example
+  `https://api.groq.com/openai/v1`), `TRANSCRIPTION_API_KEY` (on the server only) and `TRANSCRIPTION_API_MODEL`
+  (a model that returns word timestamps, for example `whisper-large-v3-turbo`; a model that returns text only is
+  refused, because cuts and captions are never timed by guessing). `TRANSCRIPTION_API_PARALLEL` (default 4, up to
+  16) chunks are uploaded at once: lower it if the provider answers 429.
+  - It is what makes `TRANSCRIBE_WHOLE=true` practical on the droplet: the whole transcript then comes back in
+    seconds per chunk instead of loading the CPU, and the AI's transcript pass (U3) can run on every job.
+  - Chunks are the same quiet-point chunks as the local provider, capped at 10 minutes (a 16 kHz mono WAV of
+    19 MB, under the 25 MB upload limit hosts apply). A busy or failing host is tried 3 times per chunk.
+  - **If the host is down** a Clip Maker job still finishes: its clips are picked from the signals, as without a
+    whole transcript, and the job's counts show `transcribe_whole_failed`. A transcript, summary or Video Finder
+    job fails and is refunded, as any failed job.
+  - The clips' burned captions still come from the local caption model (`WHISPER_MODEL`), which transcribes only
+    the clips that are made. The hosted text is what the AI reads, what Video Finder searches and what the
+    transcript download returns.
+  - **Money and privacy (owner):** the provider bills per audio hour (no credit price changes with it), and
+    users' audio is sent to that provider. Accept its data processing agreement and list it on `/privacy` before
+    turning it on (docs/launch-checklist.md, item 3).
 - `TRANSCRIBE_PARALLEL` (default 1, up to 8): chunks transcribed at once, for whole-recording transcription (Video
   Finder's index today). Leave it at 1 on the 4 vCPU droplet: one model already uses every core. On a machine
   with 8 or more cores try 2 to 4 and compare with `scripts/job_timings.py`. Each extra one adds memory.
