@@ -239,9 +239,9 @@ def clip_json(c: Clip, storage) -> dict:
 
 
 def with_display_scores(db: Session, clips: list[dict]) -> list[dict]:
-    """Adds display_score: the AI's own rating of the clip as a whole number, 0 to 100 (scoring.display_scores).
-    Worked out on every read and never stored. None for a clip the AI did not rate. The raw numbers (`score`,
-    `virality`) are left as they are.
+    """Adds display_score: the AI's own rating of the clip on a fixed 56 to 99 scale (scoring.display_scores; no
+    clip shows 55 or less). Worked out on every read and never stored. None for a clip the AI did not rate. The
+    raw numbers (`score`, `virality`) are left as they are.
 
     A clip's number does not depend on the other clips of its run: it is no longer stretched so that the best
     clip of every run shows 90 or more. The scores are still read one run at a time, from its stored clips (the
