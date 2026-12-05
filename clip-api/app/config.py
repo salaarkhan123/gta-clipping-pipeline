@@ -171,10 +171,16 @@ class Settings(BaseSettings):
     video_encoder: str = "libx264"    # libx264 (default) | h264_nvenc (bench / future only)
     whisper_device: str = "cpu"       # cpu (default) | cuda (faster-whisper CUDA stub)
     nvdec: bool = False               # optional -hwaccel cuda; not wired into render_clip yet
-    # Whole-recording transcription. "local" runs the Whisper models above; hosted providers are added with
-    # their adapters. TRANSCRIBE_PARALLEL chunks run at once: leave it at 1 on a 4 vCPU server (one model already
-    # uses every core) and raise it on a machine with 8 or more (see DEPLOY.md, "Measuring speed").
+    # Whole-recording transcription. "local" runs the Whisper models above. "whisper_api" sends the audio to a hosted
+    # Whisper behind the OpenAI-compatible POST <TRANSCRIPTION_API_URL>/audio/transcriptions (app/pipeline/stt.py):
+    # it costs money per audio hour at the provider and sends users' audio to that provider (DEPLOY.md, "Hosted
+    # transcription"). TRANSCRIBE_PARALLEL chunks run at once for the local model: leave it at 1 on a 4 vCPU server
+    # (one model already uses every core) and raise it on a machine with 8 or more (see DEPLOY.md, "Measuring speed").
     transcription_provider: str = "local"
+    transcription_api_url: str = ""           # the API base, https only, e.g. https://api.groq.com/openai/v1
+    transcription_api_key: str = ""           # set it on the server only, never in chat or git
+    transcription_api_model: str = ""         # a model with word timestamps, e.g. whisper-large-v3-turbo
+    transcription_api_parallel: int = Field(4, ge=1, le=16)   # chunks uploaded at once (the provider's rate limit)
     transcribe_parallel: int = Field(1, ge=1, le=8)
     transcribe_chunk_sec: int = Field(300, ge=60, le=1800)
     # Clip Maker transcribes the whole recording first (with word timings) and keeps it for every later job on the
@@ -236,6 +242,15 @@ class Settings(BaseSettings):
         return v
 
     @property
+    def transcription_api(self):
+        """Where the hosted transcription provider lives (stt.HostedApi), or None when it is not the provider."""
+        if self.transcription_provider != "whisper_api":
+            return None
+        from .pipeline.stt import HostedApi
+        return HostedApi(self.transcription_api_url.strip(), self.transcription_api_key.strip(),
+                         self.transcription_api_model.strip(), self.transcription_api_parallel)
+
+    @property
     def packs(self) -> list[dict]:
         return json.loads(self.credit_packs)
 
@@ -274,6 +289,9 @@ class Settings(BaseSettings):
                             "or EMAIL_PROVIDER=smtp with SMTP_HOST")
         if self.publishing and not self.publish_token_key:
             problems.append("PUBLISH_TOKEN_KEY must be set when PUBLISHING is true")
+        api = self.transcription_api
+        if api is not None:
+            problems += api.problems()        # names the settings; never shows the key
         if problems:
             raise RuntimeError("Unsafe production config: " + "; ".join(problems))
 

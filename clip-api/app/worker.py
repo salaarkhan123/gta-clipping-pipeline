@@ -126,6 +126,14 @@ def spoken_language(upload_id: str, asked: str | None, has_audio: bool, src: Pat
     return found, found is not None
 
 
+def stt_provider(transcriber):
+    """The configured whole-recording transcription provider for this job's transcriber (stt.provider_for): the
+    local model, or the hosted one in that transcriber's language."""
+    s = get_settings()
+    return provider_for(s.transcription_provider, transcriber, s.transcribe_chunk_sec, s.transcribe_parallel,
+                        api=s.transcription_api)
+
+
 def timing_words(transcriber):
     """The transcriber that makes a stored whole transcript: the same model, timing every word."""
     timed = getattr(transcriber, "timing_words", None)
@@ -445,7 +453,7 @@ def process_job(job_id: str, transcriber: Transcriber | None = None, pipeline=ru
             tkey = transcript_key(upload_id)
             heard, cached = load_heard(storage, upload_id, language or "en", work)
             tr = timing_words(indexer or transcriber)
-            stt = provider_for(s.transcription_provider, tr, s.transcribe_chunk_sec, s.transcribe_parallel)
+            stt = stt_provider(tr)
             new_t, result = run_text_job(tool, src, video_sec, language, target, cached, stt, languages.translator(ai),
                                          languages.summarizer(ai), work / "out", progress, deadline, detected, heard)
             if new_t is not None:
@@ -498,8 +506,7 @@ def process_job(job_id: str, transcriber: Transcriber | None = None, pipeline=ru
                 src, query, max_results, make_clips, clip_length,
                 RenderOptions(caption_font=s.caption_font, **options), work / "out", progress, transcriber,
                 deadline, cached_t, mode=mode, embedder=embedder, vindex=cached_v, indexer=indexer,
-                provider=provider_for(s.transcription_provider, timing_words(indexer or transcriber),
-                                      s.transcribe_chunk_sec, s.transcribe_parallel), heard=heard)
+                provider=stt_provider(timing_words(indexer or transcriber)), heard=heard)
             # Keep both indexes so later searches on this upload skip the expensive part.
             if new_t is not None:
                 new_t.update(language=language or "en", language_detected=detected)
@@ -549,16 +556,25 @@ def process_job(job_id: str, transcriber: Transcriber | None = None, pipeline=ru
             # want_whole = global TRANSCRIBE_WHOLE or this job's ClipOptions.transcribe_whole (#260).
             if want_whole and audio is not None and (indexer or transcriber) is not None and not whole_ok:
                 progress("transcribing", 5)
-                stt = provider_for(s.transcription_provider, timing_words(indexer or transcriber),
-                                   s.transcribe_chunk_sec, s.transcribe_parallel)
-                with timer.stage("transcribe_whole"):
-                    doc = complete(heard, audio.path, video_sec, stt, work, deadline,
-                                   lambda k, m: progress("transcribing", 5 + int(20 * k / m)))
-                timer.count("transcribed_whole_sec", round(sum(min(p.end, video_sec) - p.start for p in heard.added), 1))
-                doc.update(language=language or "en", language_detected=detected)
-                (work / "transcript.json").write_text(json.dumps(doc))
-                storage.put(transcript_key(upload_id), work / "transcript.json")
-                heard, _ = load_heard(storage, upload_id, language or "en", work)     # the whole one, then the pieces
+                stt = stt_provider(timing_words(indexer or transcriber))
+                doc = None
+                try:
+                    with timer.stage("transcribe_whole"):
+                        doc = complete(heard, audio.path, video_sec, stt, work, deadline,
+                                       lambda k, m: progress("transcribing", 5 + int(20 * k / m)))
+                except PipelineError as e:
+                    # The hosted provider is down or refused: the clips are still made, picked from the signals as
+                    # without a whole transcript (the AI's transcript pass is skipped). Anything else fails the job.
+                    if e.code != "transcription_failed":
+                        raise
+                    log.warning("job %s: whole transcription failed; picking clips from the signals", job_id)
+                    timer.count("transcribe_whole_failed")
+                if doc is not None:
+                    timer.count("transcribed_whole_sec", round(sum(min(p.end, video_sec) - p.start for p in heard.added), 1))
+                    doc.update(language=language or "en", language_detected=detected)
+                    (work / "transcript.json").write_text(json.dumps(doc))
+                    storage.put(transcript_key(upload_id), work / "transcript.json")
+                    heard, _ = load_heard(storage, upload_id, language or "en", work)     # the whole one, then the pieces
             elif want_whole and whole_ok:
                 timer.count("transcript_whole_reused")
 
@@ -833,7 +849,7 @@ def main() -> None:
     if s.sentry_dsn:
         log_redact.init_sentry(s.sentry_dsn)
     init_db()
-    provider_for(s.transcription_provider, None)                 # an unknown provider stops the worker here, not mid-job
+    stt_provider(None)                 # an unknown or unconfigured provider stops the worker here, not mid-job
     FasterWhisperTranscriber.workers = s.transcribe_parallel     # before the models load
     transcriber, indexer, embedder = default_transcriber(), default_indexer(), default_embedder()
     log.info("worker started (captions: %s, search index: %s, visual search: %s)",
