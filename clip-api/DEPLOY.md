@@ -382,9 +382,8 @@ counts by hand, and the top three are approved by an admin. The rules are in `ap
 on `/league/` is in `app/league_rules.py`.
 
 - Migration order. The league tables are revisions `0012_league` and `0013_league_hide`, which follow `0011`.
-  The security PR #274 adds its own `0012` (admin MFA), also on `0011`. Whichever merges second must set its
-  first revision's `down_revision` to the other branch's newest revision (`0012_league` is already on main, so
-  #274's `0012` must revise the league's newest revision on main), or Alembic finds two heads and `deploy.sh` stops before the restart. Check with
+  The admin MFA column (security PR #274) was written as `0012` on `0011` too, which gave Alembic two heads; it
+  is now `0014_admin_mfa` and follows `0013_league_hide`, so there is one head. Check with
   `python scripts/check_migrations.py --versions app/migrations/versions --current <live revision>` before a deploy.
 - Run it from `/dashboard/admin/league/`, signed in as an admin account (`scripts/admin.py make-admin`).
   A new competition is a draft only admins see. "Open to the public" publishes it.

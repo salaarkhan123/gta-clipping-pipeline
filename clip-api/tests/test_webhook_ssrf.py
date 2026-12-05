@@ -66,6 +66,7 @@ def test_send_webhook_uses_pin_not_rebinding(client, user, pin_web, monkeypatch)
             expires_at=utcnow() + timedelta(days=1),
         )
         db.add(up)
+        db.flush()      # the upload row first: Postgres enforces jobs.upload_id (SQLite does not), and nothing orders the two inserts
         job = Job(
             id=new_id("job"), account_id=account.id, upload_id=up.id, status="SUCCEEDED",
             options={}, duration_sec=10.0, credits_reserved=0, credits_charged=0,

@@ -15,7 +15,7 @@ TABLES = {"creator_profiles", "league_competitions", "league_entries", "league_v
 def test_migration_0012_league_builds_the_league_tables_under_the_head(db):  # noqa: F811
     e = db("league")
     migrate(e)
-    assert head() == "0013_league_hide"
+    assert head() == "0014_admin_mfa"      # the admin MFA column (#274) follows the league migrations
     assert TABLES <= set(inspect(e).get_table_names())
     assert diffs(e) == []
     uniques = {tuple(u["column_names"]) for u in inspect(e).get_unique_constraints("league_entries")}
