@@ -87,7 +87,7 @@ Owner's decisions (2026-11-16, PARITY.md "Decisions"):
 | | `caption_position` | `auto`, `seam`, `lower`, `center` | `auto` (seam in split layouts, lower third otherwise) | B |
 | | `caption_accent` | `#RRGGBB` or null (the style's own) | null | B |
 | | `caption_emoji` | bool | false | B |
-| Clip object | `display_score` (calibrated per job, see "Score calibration"), next to the raw `score` and `scores` | | | A |
+| Clip object | `display_score` (the AI's own rating on a 56 to 99 scale, see "Displayed score"), next to the raw `score` and `scores` | | | A |
 | `GET /v1/options` | every option `POST /v1/clips` accepts, with values, default and limits, read from the request model. The website builds its form from it: a control appears only once the API accepts the option | | | orchestrator (`app/routes_meta.py`) |
 | `GET /v1/templates` | `?game=` filter; `?kind=preset` for the game-type presets; each template as below | | | C |
 | `GET /v1/templates/{id}/poster` | the template's poster image; `preview.poster` is this path | | | C |
@@ -182,15 +182,16 @@ Caption look (`caption_look`, an option of every tool, stored only when sent; a 
 
 `measure` exits 1 while a limit is broken. `sheet` renders each eval window as a preview and cuts a contact sheet per game and aspect for the owner (renders are deleted; footage is never committed).
 
-## Score calibration (A)
+## Displayed score (A)
 
-`display_score` is computed per job when clips are read, never stored. With raw AI scores `s` (0 to 100) for the job's rated clips, `hi = max(s)`, `lo = min(s)`:
+`display_score` is computed when clips are read, never stored. It is the AI's own rating of the clip (`virality.score`, 0 to 100) placed on a fixed scale from 56 to 99: `56 + 0.43 x raw`, rounded to a whole number, halves up. A clip the AI did not rate has no `display_score`.
 
-- `top = 90 + 9 * clamp((hi - 40) / 50, 0, 1)`: the best clip shows 90 to 99, higher when its raw score is higher.
-- `floor = max(55, top - 40)`.
-- `display = round(floor + (top - floor) * (s - lo) / (hi - lo))`; one rated clip, or all equal, shows `top`.
-- Order never changes: sorting by `display_score` gives the same order as sorting by the raw score (ties stay ties). Clips the AI did not rate have no `display_score`.
-- `score` and `scores` stay raw. The website shows `display_score` as "N /100" and the raw numbers in the tooltip.
+- No clip shows 55 or less (owner's rule, 2026-12-05). A raw 0 shows 56, a raw 50 shows 78, a raw 100 shows 99.
+- The scale is the same for every job. A clip's number does not depend on the other clips of its job, and deleting a clip changes nothing for the rest.
+- Order never reverses: a higher raw score never shows a lower number, and ties stay ties. Raw scores a point or two apart can show the same number.
+- `score` and `scores` stay raw. The website shows `display_score` as "N /100".
+- It is the AI's opinion of the clip, never a probability or a prediction of views.
+- Until 2026-12 the number was stretched per job (best clip 90 to 99, none under 55). That is gone: a job whose best moment the AI rated 43 showed 90; it now shows 74.
 
 ## URL clipping
 

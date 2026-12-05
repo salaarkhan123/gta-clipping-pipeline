@@ -239,13 +239,13 @@ def clip_json(c: Clip, storage) -> dict:
 
 
 def with_display_scores(db: Session, clips: list[dict]) -> list[dict]:
-    """Adds display_score: the AI's raw score calibrated across the clips of the same run (scoring.display_scores;
-    the best clip of a run shows 90 to 99). Worked out on every read and never stored. None for a clip the AI did
-    not rate. The raw numbers (`score`, `virality`) are left as they are.
+    """Adds display_score: the AI's own rating of the clip on a fixed 56 to 99 scale (scoring.display_scores; no
+    clip shows 55 or less). Worked out on every read and never stored. None for a clip the AI did not rate. The
+    raw numbers (`score`, `virality`) are left as they are.
 
-    The scale is set by the run's stored clips only, the same set `rank` counts: a deleted clip no longer takes
-    part, so after the best or the weakest clip is deleted the others are spread over what remains, and while a
-    job is still running it covers the clips stored so far."""
+    A clip's number does not depend on the other clips of its run: it is no longer stretched so that the best
+    clip of every run shows 90 or more. The scores are still read one run at a time, from its stored clips (the
+    same set `rank` counts), which is where a calibration measured against labels would plug in."""
     job_ids = {c["job_id"] for c in clips}
     raw: dict[str, dict[str, int | float | None]] = {}
     if job_ids:

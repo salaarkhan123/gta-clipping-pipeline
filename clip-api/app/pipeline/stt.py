@@ -1,15 +1,19 @@
 """Speech-to-text over a whole recording: the audio is extracted once, then a provider transcribes the file.
 
 - `extract_audio` decodes the source's audio a single time into a 16 kHz mono WAV and, in the same pass, measures
-  the loudness per second. Measured on a 2-hour recording it costs a few seconds more than measuring the levels
-  alone, and cutting candidates from the WAV saves nothing over ffmpeg's seeks, so the clip pipeline does not
-  extract by default: a caller that already has the audio passes it in.
+  the loudness per second. The clip *pipeline* still takes `source_audio` as an optional argument (no extract
+  inside `run_pipeline`). The Clip Maker *worker* always extracts once when the upload has audio, so levels,
+  candidate windows, silence edits, and optional whole-file STT share that decode (research A2 / S3).
 - `slice_wav` cuts a piece out of that WAV by seeking in the file: no ffmpeg, no second decode.
 - A provider turns the whole WAV into a `Transcript` with absolute times. `LocalProvider` runs the local Whisper
   model over chunks that are cut at quiet points, several at once when the machine has the cores for it.
-  Hosted providers plug in behind the same method.
+  `HostedWhisperProvider` sends the same chunks to a hosted Whisper behind the OpenAI-compatible
+  `POST <base>/audio/transcriptions` and reads the word timings from its `verbose_json` reply.
 """
+import logging
+import random
 import re
+import time
 import wave
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +26,7 @@ from .ff import SAFE_IN, Deadline, PipelineError, run
 from .transcribe import Transcriber, Transcript
 
 RATE = 16000
+log = logging.getLogger("clipapi.stt")
 
 
 @dataclass
@@ -189,12 +194,186 @@ def complete(heard, wav: Path, duration: float, stt, work_dir: Path, deadline: D
     return doc_of(known.text(0.0, duration + 1.0), duration, models.pop() if len(models) == 1 else "mixed")
 
 
-PROVIDERS = ("local",)      # hosted providers are added here with their adapters
+HOSTED = "whisper_api"
+HOSTED_PREFIX = "api:"              # the name hosted pieces are kept under: "api:<model>" (heard.model_of shape)
+HOSTED_MAX_CHUNK_SEC = 600.0        # 16 kHz mono 16-bit WAV: 19.2 MB, under the 25 MB upload limit hosts apply
+HOSTED_TIMEOUT_SEC = 120.0          # one request, end to end
+HOSTED_TRIES = 3                    # per chunk: 429, 5xx and network errors are tried again; other 4xx are not
+# Whisper's own rule for "this segment is not speech" (no_speech_threshold and logprob_threshold): a hosted reply
+# carries both numbers per segment, so text made up over gunfire or music is dropped the way the local model drops it.
+NO_SPEECH_PROB, LOW_LOGPROB = 0.6, -1.0
+UNAVAILABLE = "Transcription is temporarily unavailable. Please try again shortly."     # what a user is shown
+_sleep = time.sleep                 # the wait between tries (a seam for tests)
 
 
-def provider_for(name: str, transcriber: Transcriber | None, chunk_sec: float = 300.0, parallel: int = 1):
-    """The configured provider, or None when there is nothing to transcribe with."""
+def _http():
+    """The HTTP client the hosted provider uploads with. A seam for tests (they never use the network)."""
+    import httpx
+    return httpx.Client()
+
+
+@dataclass(frozen=True)
+class HostedApi:
+    """Where the hosted Whisper lives. `url` is the API base (it ends before /audio/transcriptions)."""
+    url: str
+    key: str
+    model: str
+    parallel: int = 4
+
+    def problems(self) -> list[str]:
+        """What is missing or unusable, in the settings' names (TRANSCRIPTION_API_*). The key is never shown."""
+        out = []
+        if not self.url.lower().startswith("https://"):
+            out.append("TRANSCRIPTION_API_URL must be an https URL (the API base, e.g. https://host/openai/v1)")
+        if not self.key:
+            out.append("TRANSCRIPTION_API_KEY is not set")
+        if not self.model:
+            out.append("TRANSCRIPTION_API_MODEL is not set")
+        return out
+
+
+def parse_hosted(reply: dict, length: float) -> Transcript:
+    """A `verbose_json` transcription reply as a Transcript, times inside [0, length].
+
+    Word timings are required: text without them is refused (captions and cuts are never timed by guessing).
+    A reply with no text at all is silence: an empty transcript."""
+    def span(row) -> tuple[float, float] | None:
+        try:
+            a, b = float(row["start"]), float(row["end"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        a, b = max(0.0, min(a, length)), max(0.0, min(b, length))
+        return (round(a, 3), round(max(a, b), 3))
+
+    segments, dropped = [], []
+    for seg in reply.get("segments") or []:
+        at, text = span(seg), str(seg.get("text") or "").strip()
+        if at is None or not text:
+            continue
+        try:
+            silent = float(seg.get("no_speech_prob", 0.0)) > NO_SPEECH_PROB and float(seg.get("avg_logprob", 0.0)) < LOW_LOGPROB
+        except (TypeError, ValueError):
+            silent = False
+        (dropped if silent else segments).append((at[0], at[1], text))
+    words = []
+    for row in reply.get("words") or []:
+        at, word = span(row), str(row.get("word") or "").strip()
+        if at is None or not word:
+            continue
+        middle = (at[0] + at[1]) / 2
+        if any(a <= middle <= b for a, b, _ in dropped):
+            continue                                    # a word of a segment that was not speech
+        words.append((at[0], at[1], word))
+    if not words and (segments or (not dropped and str(reply.get("text") or "").strip())):
+        # The operator's to fix: a model without timestamp_granularities=word (DEPLOY.md, "Hosted transcription").
+        log.error("hosted transcription returned text without word timings")
+        raise PipelineError("transcription_failed", UNAVAILABLE)
+    if words and not segments:                          # a host that returns words only: one segment over them
+        segments = [(words[0][0], words[-1][1], " ".join(w for _, _, w in words))]
+    return Transcript(words=words, segments=segments)
+
+
+class HostedWhisperProvider:
+    """A hosted Whisper model behind the OpenAI-compatible transcription endpoint. The recording is cut into the
+    same quiet-point chunks as the local provider; each is uploaded as a 16 kHz mono WAV, several at once.
+
+    Nothing about a request is logged but its status: never the key, the audio or the text."""
+    name = HOSTED
+
+    def __init__(self, api: HostedApi, language: str | None = None, chunk_sec: float = 300.0, client=None):
+        self.api, self.language = api, language
+        self.chunk_sec = max(60.0, min(float(chunk_sec), HOSTED_MAX_CHUNK_SEC))
+        self._client = client
+
+    @property
+    def model(self) -> str:
+        """The name what it transcribes is kept under (every piece has word timings)."""
+        return HOSTED_PREFIX + self.api.model
+
+    def _post(self, client, piece: Path, deadline: Deadline | None) -> dict:
+        data = {"model": self.api.model, "response_format": "verbose_json", "temperature": "0",
+                "timestamp_granularities[]": ["word", "segment"]}
+        if self.language:
+            data["language"] = self.language
+        last = "no answer"
+        for attempt in range(HOSTED_TRIES):
+            left = deadline.remaining(HOSTED_TIMEOUT_SEC) if deadline else HOSTED_TIMEOUT_SEC   # raises when time is up
+            try:
+                with open(piece, "rb") as fh:
+                    resp = client.post(self.api.url.rstrip("/") + "/audio/transcriptions", data=data,
+                                       files={"file": (piece.name, fh, "audio/wav")},
+                                       headers={"Authorization": f"Bearer {self.api.key}"}, timeout=max(1.0, left))
+            except Exception as e:                      # httpx.HTTPError and friends: the network, or a timeout
+                last = type(e).__name__
+            else:
+                if resp.status_code == 200:
+                    try:
+                        reply = resp.json()
+                    except ValueError:
+                        reply = None
+                    if isinstance(reply, dict):
+                        return reply
+                    last = "an unreadable reply"
+                elif resp.status_code == 429 or resp.status_code >= 500:
+                    last = f"HTTP {resp.status_code}"
+                else:                                   # a bad key, model or request: trying again changes nothing
+                    log.error("hosted transcription refused the request: HTTP %s (check TRANSCRIPTION_API_*)",
+                              resp.status_code)
+                    raise PipelineError("transcription_failed", UNAVAILABLE)
+            if attempt + 1 < HOSTED_TRIES:
+                _sleep(min(8.0, 1.5 * 2 ** attempt) + random.random() * 0.5)
+        log.error("hosted transcription gave up after %s tries: %s", HOSTED_TRIES, last)
+        raise PipelineError("transcription_failed", UNAVAILABLE)
+
+    def transcribe_file(self, wav: Path, work_dir: Path, deadline: Deadline | None = None,
+                        on_progress: Callable[[int, int], None] | None = None) -> Transcript:
+        bounds = chunk_bounds(wav, self.chunk_sec)
+        done = [0]
+        client = self._client or _http()
+
+        def one(item: tuple[int, tuple[float, float]]) -> Transcript:
+            i, (a, b) = item
+            if deadline:
+                deadline.remaining()                       # raises once the job's time is up
+            piece = work_dir / f"stt-api{i}.wav"
+            length = slice_wav(wav, a, b - a, piece)
+            try:
+                part = parse_hosted(self._post(client, piece, deadline), length) if length > 0 else Transcript()
+            finally:
+                piece.unlink(missing_ok=True)
+            done[0] += 1
+            if on_progress:
+                on_progress(done[0], len(bounds))
+            return shifted(part, a)
+
+        try:
+            with ThreadPoolExecutor(max(1, self.api.parallel)) as pool:
+                parts = list(pool.map(one, enumerate(bounds)))  # map keeps the chunks in order
+        finally:
+            if self._client is None:
+                client.close()
+        return joined(parts)
+
+
+PROVIDERS = ("local", HOSTED)
+
+
+def provider_for(name: str, transcriber: Transcriber | None, chunk_sec: float = 300.0, parallel: int = 1,
+                 api: HostedApi | None = None):
+    """The configured provider, or None when there is nothing to transcribe with.
+
+    `api` is where the hosted provider lives (worker: from the TRANSCRIPTION_API_* settings). The hosted provider
+    transcribes in the language of `transcriber` (the job's local transcriber, already switched to the spoken
+    language), and like the local one it is only handed out when the server transcribes at all."""
     if name not in PROVIDERS:
         raise PipelineError("transcription_unavailable",
                             f"Transcription provider '{name}' is not available on this server (available: {', '.join(PROVIDERS)}).")
+    if name == HOSTED:
+        problems = api.problems() if api is not None else ["TRANSCRIPTION_API_URL, _KEY and _MODEL are not set"]
+        if problems:
+            raise PipelineError("transcription_unavailable",
+                                "Transcription provider 'whisper_api' is not configured: " + "; ".join(problems) + ".")
+        if transcriber is None:
+            return None
+        return HostedWhisperProvider(api, getattr(transcriber, "language", None), chunk_sec)
     return LocalProvider(transcriber, chunk_sec, parallel) if transcriber is not None else None

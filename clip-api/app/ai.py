@@ -28,6 +28,7 @@ SCORES = ranking.SCORES              # hook, payoff, clarity, emotion, pacing
 SCORING_VERSION = "judge-v2-equal"   # five sub-scores, equal weights; U5 recalibrates under a new version id
 PARTS = ("hook", "flow", "value", "trend")         # judge v1's four, still read from a reply in the older shape
 MAX_TOKENS = 1024
+MAX_FRAMES = 5                                      # frames of one candidate sent to the judge, at most
 CUT_RULE = "the best {lo} to {hi} second clip"      # the clip lengths the judge may cut; 15 to 60 unless a bucket is set
 TRANSCRIPT_CHARS = 3200                             # timed transcript sent to the judge, at least (a 60 s cut + room)
 CHARS_PER_SEC = 25                                  # ... and this much per second of the longest clip it may cut
@@ -79,6 +80,14 @@ SYSTEM = (
     "cut.peak is the second where the most striking 1 to 2 seconds begin (the loudest reaction or the punchline). "
     "Stay within the marks you were given."
 )
+
+# Added to the system prompt when the judge is shown several frames of the moment (pipeline JUDGE_FRAMES).
+FRAMES_RULE = (
+    "\n\nFRAMES. You are shown several frames of the moment in time order, each labelled with its time mark (the "
+    "same marks as the transcript). Read them together: what changes from one to the next is what happens on screen "
+    "(a chase, a fight, a crash, a kill, a win or loss screen, the streamer's reaction on camera). When little is "
+    "said, judge the moment from the frames and the signals. If the frames show the same menu, lobby, loading or "
+    "idle screen throughout, score every part below 15.")
 
 TOOL = {
     "name": "clip_meta",
@@ -371,6 +380,26 @@ HOOK_TOOL = {"name": "clip_hook", "description": "Record the new hook.",
                               "required": ["hook"]}}
 
 
+def _image(path: Path) -> dict:
+    return {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                        "data": base64.b64encode(Path(path).read_bytes()).decode()}}
+
+
+def _frames(frames) -> list[tuple[float, Path]]:
+    """The frames of a candidate that can be sent: [(time mark, path)] in time order, files that exist, at most
+    MAX_FRAMES. Fewer than two is not "several": the caller then sends the single frame as before."""
+    out = []
+    for item in frames if isinstance(frames, (list, tuple)) else []:
+        try:
+            mark, path = float(item[0]), Path(item[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if path.is_file():
+            out.append((mark, path))
+    out.sort(key=lambda x: x[0])
+    return out[:MAX_FRAMES] if len(out) > 1 else []
+
+
 def _timeline_text(timeline) -> str:
     """(U4) The signal timeline inside the window, on the transcript's time marks: per signal, the seconds where it
     peaks. `timeline` is {signal: [(mark, strength 0-1), ...]} (pipeline._timeline); empty when there is none."""
@@ -395,9 +424,12 @@ class ClaudeAI:
     def clip_meta(self, transcript: str, context: dict, thumb: Path | None = None) -> dict | None:
         context = context if isinstance(context, dict) else {}
         content = []
-        if isinstance(thumb, (str, Path)) and Path(thumb).is_file():
-            content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
-                                                        "data": base64.b64encode(Path(thumb).read_bytes()).decode()}})
+        several = _frames(context.get("frames"))
+        for mark, path in several:      # each frame after its label, in time order
+            content.append({"type": "text", "text": f"Frame at [{mark:.1f}]:"})
+            content.append(_image(path))
+        if not several and isinstance(thumb, (str, Path)) and Path(thumb).is_file():
+            content.append(_image(Path(thumb)))
         lines = context.get("lines")
         system = system_for(context.get("cut_range"))
         bucket = system != SYSTEM      # a clip-length bucket: the cut rule names its range, and more transcript is sent
@@ -426,6 +458,8 @@ class ClaudeAI:
                 "messages": [{"role": "user", "content": content}]}
         if interest:
             body["system"] += PROMPT_RULE
+        if several:
+            body["system"] += FRAMES_RULE
         language = name_of(context.get("language")) if isinstance(context.get("language"), str) else None
         if language:
             body["system"] += LANGUAGE_RULE.format(name=language)

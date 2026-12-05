@@ -152,6 +152,8 @@ def judged(video, out, **opts):
     seen = []
 
     def judge(text, frame, ctx):
+        # The frames ride in the context as (time mark, path): keep the file names, which do not depend on `out`.
+        ctx = {**ctx, **({"frames": [(m, p.name) for m, p in ctx["frames"]]} if "frames" in ctx else {})}
         seen.append((frame.name, text, ctx))            # cand0.jpg, cand1.jpg, ...: which candidate this call is for
         return {"title": "t", "titles": ["t", "u", "v"], "virality": {"score": 80}}
     clips = run_pipeline(video, PipelineOptions(max_clips=1, clip_length=10, captions=False, tighten=False, punch_zoom=False,
