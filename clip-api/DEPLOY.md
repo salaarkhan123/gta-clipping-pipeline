@@ -101,6 +101,12 @@ transcript tools). How to confirm a hit on a re-run: [docs/transcript-reuse.md](
   `llm_pass_failed`. `false` turns it off. **U1's transcript reuse and this pass only run with
   `TRANSCRIBE_WHOLE=true`**: set it in the Step 2 deploy, or make it the default once hosted transcription lands
   (the local model is the bottleneck on CPU).
+- `JUDGE_FRAMES` (default `3`; `1`, `3` or `5`): how many frames of each candidate the AI judge is shown, spread
+  evenly over the moment in time order and labelled with their time marks. One frame cannot show a chase, a fight
+  or a kill; three show what changes on screen. `1` is the old behaviour (the middle frame only). Each 640-pixel
+  frame is roughly 300 input tokens, so `3` adds about 600 input tokens per judged candidate (an estimate from the
+  image size, not a measurement: read `judge_ai` in a job's stages and the provider's usage page). The frames are
+  cut in parallel (4 at a time); a job's counts show `judge_frames`. No credit price changes with it.
 - `CLIP_QUALITY_FLOOR` (default 40, U4): with a clip-length bucket and no clip count (automatic discovery), a moment
   becomes a clip only when the AI rates it at least this (0-100; an ordinary clip is about 50). There is no quota: a
   long video gets as many clips as it has moments this good, at most 50, and none becomes filler; a job with none is

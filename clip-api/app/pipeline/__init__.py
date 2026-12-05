@@ -80,6 +80,11 @@ SILENT_DB = -90.0                             # the level given to seconds outsi
 JUDGE_WEIGHT = 0.75                           # final rank = 0.75 * judge score + 0.25 * signal strength
 JUDGE_FLOOR = 20                              # judge scores below this are junk (menus, intro cards, dead air)
 JUDGE_THREADS = 4
+# How many frames of each candidate the judge is shown, evenly spread over it in time order (odd, so the middle
+# frame every other step uses is one of them). One frame cannot show a chase, a fight or a kill; three show what
+# changes on screen. The worker sets it from JUDGE_FRAMES.
+JUDGE_FRAMES = 3
+JUDGE_FRAME_CHOICES = (1, 3, 5)
 # (U4) Automatic discovery (a `duration` and no `limit`): a moment becomes a clip only when the judge rates it at
 # least this; there is no quota, so a long video gets as many clips as it has moments this good (at most MAX_CLIPS).
 # The prompt anchors an ordinary clip at 50, so 40 keeps ordinary-or-better moments. Not tuned yet: tune it on the
@@ -150,6 +155,7 @@ class PipelineOptions:
     score_weights: dict | None = None     # the game's weights for the five sub-scores (ranking.py); None: equal
     score_weights_version: str = EQUAL    # ... and their name, recorded on every clip they ranked
     moment_layout: bool = False           # auto: draw each moment for what it shows (PROVISIONAL; off: one layout)
+    judge_frames: int = JUDGE_FRAMES      # frames of each candidate the judge is shown: 1, 3 or 5 (the worker sets it)
     observe_hud_ocr: bool = False         # #202: run HUD OCR for logs/eval only; never ranks while weights stay 0
 
 
@@ -484,7 +490,8 @@ def run_pipeline(input_path: Path, options: PipelineOptions, out_dir: Path,
                         timer, limits=cut_limits, floor=t0, every=every,
                         quality_floor=options.quality_floor,
                         weights=(options.score_weights, options.score_weights_version),
-                        timeline=lambda c: _timeline(series, c.offset, c.end + JUDGE_PAD, base))
+                        timeline=lambda c: _timeline(series, c.offset, c.end + JUDGE_PAD, base),
+                        frames=options.judge_frames)
         if not ranked:      # (U4) automatic discovery found no moment over the quality floor: a refunded failure
             raise PipelineError("no_moments", "No moment in this video reached the quality bar for a clip.")
     # Without the new options this is max_clips over the whole video, as before. A long list is spread by how
@@ -934,13 +941,16 @@ def _judge(candidates: list[_Candidate], judge: Judge, src: Path, out_dir: Path,
            duration: float = float("inf"), focus: str | None = None, timer: Timer | None = None,
            limits: tuple[float, float] | None = None, floor: float = 0.0, every: bool = False,
            quality_floor: int = QUALITY_FLOOR, weights: tuple[dict | None, str] = (None, EQUAL),
-           timeline=None) -> list[_Candidate]:
+           timeline=None, frames: int = JUDGE_FRAMES) -> list[_Candidate]:
     """Rate every candidate, drop the junk, and return them best first. The judge may also choose each clip's cut:
     15-60 s, or inside `limits` (told to the judge as `cut_range`, whole seconds).
     `every`: the caller returns all of them, not a top N, so only moments the judge rated at or above its floor
     count, and with it the clip count is not a quota: only moments rated at least `quality_floor` are kept;
     moments it failed to rate are used only when it rated none at all.
-    `timeline(c)`: the signal peaks inside the candidate's transcript, sent to the judge (see _timeline)."""
+    `timeline(c)`: the signal peaks inside the candidate's transcript, sent to the judge (see _timeline).
+    `frames`: how many frames of each candidate the judge is shown (JUDGE_FRAME_CHOICES; anything else counts as 1).
+    The judge's `frame` argument is always the middle one; with more than one, all of them ride in its context as
+    `frames`: [(time mark on the transcript's marks, path), ...] in time order."""
     timer = timer or Timer()
     progress("judging", 60)
     # A candidate flagged as a standby screen (U2: BRB, intro card, empty chair, menu) is never judged or kept.
@@ -952,12 +962,31 @@ def _judge(candidates: list[_Candidate], judge: Judge, src: Path, out_dir: Path,
         candidates = [c for c in candidates if c.features.get("standby") is not True]
         if not candidates:
             raise PipelineError("no_moments", "No stand-out moments were found in this video.")
-    with timer.stage("judge_frames"):
-        frames = [_frame(src, (c.start + c.end) / 2, out_dir / f"cand{i}.jpg", deadline) for i, c in enumerate(candidates)]
+    per = frames if frames in JUDGE_FRAME_CHOICES else 1
+    middle = per // 2
+
+    def shot(job: tuple[int, int]) -> Path | None:
+        i, k = job
+        c = candidates[i]
+        # The middle frame keeps the name it always had (cand<i>.jpg); the others sit beside it.
+        name = f"cand{i}.jpg" if k == middle else f"cand{i}_{k}.jpg"
+        return _frame(src, c.start + (k + 0.5) / per * (c.end - c.start), out_dir / name, deadline)
+
+    with timer.stage("judge_frames"), ThreadPoolExecutor(JUDGE_THREADS) as pool:
+        jobs = [(i, k) for i in range(len(candidates)) for k in range(per)]
+        shots = dict(zip(jobs, pool.map(shot, jobs)))           # in parallel: one seek and one frame each
+        frames = [shots[(i, middle)] for i in range(len(candidates))]
         for c, f in zip(candidates, frames):      # what the moment looks like, for the same-screen test (variety.py)
             seen = picture_hash(f)
             if seen is not None:
                 c.features["picture"] = f"{seen:016x}"
+    timer.count("judge_frames", sum(1 for f in shots.values() if f))
+
+    def shown(i: int) -> list[tuple[float, Path]]:
+        """Candidate i's frames in time order, each with its time mark on the transcript's marks."""
+        c = candidates[i]
+        return [(round(c.start + (k + 0.5) / per * (c.end - c.start) - c.offset, 1), shots[(i, k)])
+                for k in range(per) if shots[(i, k)]]
 
     def rate(i: int):
         c = candidates[i]
@@ -968,13 +997,14 @@ def _judge(candidates: list[_Candidate], judge: Judge, src: Path, out_dir: Path,
                                        "window": (round(c.start - c.offset, 1), round(c.end - c.offset, 1)),
                                        **({"cut_range": (math.ceil(limits[0]), math.floor(limits[1]))} if limits else {}),
                                        **({"timeline": timeline(c)} if timeline is not None else {}),
+                                       **({"frames": shown(i)} if per > 1 and len(shown(i)) > 1 else {}),
                                        **({"focus": focus} if focus else {}),
                                        **({"standby": c.features["standby_share"]} if c.features.get("standby_share") else {})})
 
     with timer.stage("judge_ai"), ThreadPoolExecutor(JUDGE_THREADS) as pool:
         metas = list(pool.map(rate, range(len(candidates))))
     timer.count("judged", sum(1 for m in metas if m))
-    for f in frames:
+    for f in shots.values():
         if f:
             f.unlink(missing_ok=True)
     top = max((c.final for c in candidates), default=1.0) or 1.0

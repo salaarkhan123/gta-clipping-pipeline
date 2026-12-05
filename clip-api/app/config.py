@@ -3,7 +3,7 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_PACKS = json.dumps([
@@ -132,6 +132,10 @@ class Settings(BaseSettings):
     # proposes moments for the judge (app/pipeline/llm_pass.py). Costs tokens per job (measured in the U3 PR);
     # false: candidates are nominated from the signals only, as before.
     llm_pass: bool = True
+    # Frames of each candidate the AI judge is shown, spread over it in time order: 1 (the middle frame only, as
+    # before), 3 or 5. More frames show what happens on screen (a chase, a kill, a reaction) and cost more input
+    # tokens per candidate: each 640-pixel frame is roughly 300 tokens. Costs tokens per job; no credit price changes.
+    judge_frames: int = 3
     # (U4) Automatic discovery (a clip-length bucket and no clip count): the AI rating (0-100) a moment needs to become
     # a clip. No quota: a video gets as many clips as it has moments this good, never filler. Tune on tuning videos.
     clip_quality_floor: int = Field(40, ge=0, le=100)
@@ -199,6 +203,13 @@ class Settings(BaseSettings):
     # Raise on a machine with spare cores after measuring with scripts/job_timings.py; cap 8.
     render_workers: int = Field(1, ge=1, le=8)
     sentry_dsn: str = ""
+
+    @field_validator("judge_frames")
+    @classmethod
+    def _odd_frames(cls, v: int) -> int:
+        if v not in (1, 3, 5):      # odd, so the middle frame is always one of them (pipeline.JUDGE_FRAME_CHOICES)
+            raise ValueError("JUDGE_FRAMES must be 1, 3 or 5")
+        return v
 
     @property
     def packs(self) -> list[dict]:
