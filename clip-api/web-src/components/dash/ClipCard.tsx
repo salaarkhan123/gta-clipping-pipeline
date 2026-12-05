@@ -189,7 +189,7 @@ export function useSteadyOrder(clips: any[], sort: ClipSort, filter: ClipFilter,
 const TIER_NAMES: Record<string, string> = { top: "Top pick", strong: "Strong", solid: "Solid", long_shot: "Long shot" };
 const SIGNAL_NAMES: Record<string, string> = { audio: "Loud reaction", chat_motion: "Chat activity", transcript: "What was said" };
 
-// The score on the card: "N /100" once the API sends a calibrated `display_score`, the rank and tier until then.
+// The score on the card: "N /100" once the API sends a `display_score` (the AI's own rating), the rank and tier until then.
 // The numbers behind it open on hover, on keyboard focus and on a tap or click; Escape or a tap elsewhere closes them.
 export function ScoreBadge({ clip }: { clip: any }) {
   const [mode, setMode] = useState<"" | "open" | "shut">("");

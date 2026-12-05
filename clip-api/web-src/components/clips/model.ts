@@ -11,7 +11,7 @@ const V1_PARTS = Object.fromEntries(V1_SCORES.map((k) => [k, scoreLabel(k)]));
 
 export type Part = { key: string; label: string; value: number };
 export type Rating = {
-  shown: number | null;       // display_score: the AI rating calibrated across this run (55 to 99), null when not rated
+  shown: number | null;       // display_score: the AI's own rating of the clip (0 to 100), null when not rated
   raw: number | null;         // virality_score: the AI's own 0-100
   parts: Part[];              // the sub-scores behind it, five for judge v2 clips, four for older ones
   version: "v2" | "v1" | null;

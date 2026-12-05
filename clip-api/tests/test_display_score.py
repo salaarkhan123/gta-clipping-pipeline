@@ -1,5 +1,5 @@
-"""display_score: the AI's raw score calibrated across the clips of one job (docs/CONTRACTS.md, "Score calibration"),
-worked out when clips are read and returned next to the raw numbers, which stay as they are."""
+"""display_score: the AI's own rating of a clip as a whole number (docs/CONTRACTS.md, "Displayed score"), worked out
+when clips are read and returned next to the raw numbers, which stay as they are. It is not stretched per job."""
 import random
 
 import pytest
@@ -16,25 +16,23 @@ from tests.test_score_display import rated
 
 @pytest.mark.parametrize("raw, shown", [
     ([], []),
-    ([70], [95]),                                   # one clip shows the top: 90 + 9 * (70 - 40) / 50 = 95.4
-    ([20], [90]), ([40], [90]), ([0], [90]),        # a best raw score of 40 or less: the top is 90
-    ([90], [99]), ([97], [99]), ([100], [99]),      # 90 or more: the top is 99
-    ([65], [95]),                                   # 94.5: a half rounds up
-    ([50, 50, 50], [92, 92, 92]),                   # all equal: every clip shows the top (91.8)
-    ([35, 20, 10], [90, 69, 55]),                   # best below 40: top 90, floor 55
-    ([100, 90, 50], [99, 91, 59]),                  # best at 90 or above: top 99, floor 59
-    ([88, 80, 71, 64, 52, 40], [99, 92, 84, 79, 69, 59]),      # a spread: top 98.64, floor 58.64
-    ([40, 88, 52, 80, 64, 71], [59, 99, 69, 92, 79, 84]),      # the answer follows the clip, not its position
-    ([88, None, 40, None], [99, None, 59, None]),   # a clip the AI did not rate has none, and does not move the scale
-    ([None, None], [None, None]), ([None, 72], [None, 96]),
-    ([80, 80, 60], [97, 97, 57]),                   # ties stay ties
-    ([71.5, 60.25], [96, 56]),                      # raw scores need not be whole numbers
+    ([70], [70]), ([20], [20]), ([0], [0]), ([100], [100]),    # a clip shows what the AI rated it, alone or not
+    ([43], [43]),                                   # the job whose best moment is weak says so (it used to show 90)
+    ([50, 50, 50], [50, 50, 50]),
+    ([35, 20, 10], [35, 20, 10]),
+    ([88, 80, 71, 64, 52, 40], [88, 80, 71, 64, 52, 40]),
+    ([40, 88, 52, 80, 64, 71], [40, 88, 52, 80, 64, 71]),      # the answer follows the clip, not its position
+    ([88, None, 40, None], [88, None, 40, None]),   # a clip the AI did not rate has none
+    ([None, None], [None, None]), ([None, 72], [None, 72]),
+    ([80, 80, 60], [80, 80, 60]),                   # ties stay ties
+    ([71.5, 60.25, 64.49], [72, 60, 64]),           # raw scores need not be whole numbers: halves round up
+    ([-5, 120], [0, 100]),                          # never outside 0 to 100
 ])
 def test_the_formula(raw, shown):
     assert display_scores(raw) == shown
 
 
-def test_any_set_of_scores_keeps_its_order_and_stays_in_range():
+def test_any_set_of_scores_keeps_its_order_and_a_clip_does_not_depend_on_the_others():
     rng = random.Random(7)
     for _ in range(2000):
         raw = [rng.choice([None, rng.randint(0, 100), rng.randint(0, 100), round(rng.uniform(0, 100), 1)])
@@ -43,21 +41,15 @@ def test_any_set_of_scores_keeps_its_order_and_stays_in_range():
         assert len(shown) == len(raw)
         assert all((s is None) == (d is None) for s, d in zip(raw, shown))                     # None stays None
         pairs = [(s, d) for s, d in zip(raw, shown) if s is not None]
-        if not pairs:
-            continue
-        assert all(type(d) is int and 55 <= d <= 99 for _s, d in pairs)                        # whole numbers, 55 to 99
-        best = max(pairs)[1]
-        assert 90 <= best <= 99 and best == max(d for _s, d in pairs)                          # the top clip: 90 to 99
-        for (s1, d1) in pairs:
-            for (s2, d2) in pairs:
-                assert d1 == d2 if s1 == s2 else (d1 >= d2) == (s1 > s2) or d1 == d2           # never out of order
+        assert all(type(d) is int and 0 <= d <= 100 and abs(d - s) <= 0.5 for s, d in pairs)   # the raw score, rounded
+        assert all(display_scores([s]) == [d] for s, d in pairs)                               # the same alone as in a job
         by_raw = sorted(pairs, key=lambda p: p[0], reverse=True)
         assert [d for _s, d in by_raw] == sorted((d for _s, d in pairs), reverse=True)         # the raw order is a display order
 
 
-def test_a_higher_best_raw_score_shows_a_higher_top():
-    tops = [display_scores([hi, 0])[0] for hi in range(0, 101)]
-    assert tops == sorted(tops) and tops[0] == tops[40] == 90 and tops[90] == tops[100] == 99 and tops[65] == 95
+def test_the_best_clip_of_a_weak_job_is_not_lifted_to_ninety():
+    assert max(display_scores([43, 28, 37])) == 43 and min(display_scores([43, 28, 37])) == 28
+    assert display_scores([10]) == [10]
 
 
 # ---- the API -------------------------------------------------------------------------------------------------
@@ -99,10 +91,10 @@ def test_every_clip_response_carries_the_display_score_and_the_raw_numbers_stay(
         db.commit()
     before = views(client, headers, up["upload_id"], job_a)                # two clips so far, one per run
     for place, clips in before.items():
-        assert clips[first_id]["display_score"] == 94, place                # alone in its run: the top for a raw 64 (94.32)
+        assert clips[first_id]["display_score"] == 64, place                # the AI's own rating, alone in its run or not
     ids = add_clips(job_a, {"best": (0.9, rated(88)), "low": (0.2, rated(40)), "unrated": (0.1, None),
                             "loud": (0.3, {"virality": {"score": 99}, "source": "signals"})})
-    want = {ids["best"]: 99, first_id: 79, ids["low"]: 59, ids["unrated"]: None, ids["loud"]: None}
+    want = {ids["best"]: 88, first_id: 64, ids["low"]: 40, ids["unrated"]: None, ids["loud"]: None}
     after = views(client, headers, up["upload_id"], job_a)
     for place, clips in after.items():
         assert {i: clips[i]["display_score"] for i in want} == want, place          # the same answer everywhere
@@ -112,7 +104,7 @@ def test_every_clip_response_carries_the_display_score_and_the_raw_numbers_stay(
         assert {clips[i]["tier"] for i in (ids["best"], first_id, ids["low"])} == {"top", "strong", "solid"}
         assert clips[ids["best"]]["score"] == 0.9 and clips[first_id]["score"] == 0.5
     for place in ("project", "library"):
-        assert after[place][other_id]["display_score"] == 90, place          # the other run has its own scale (raw 30)
+        assert after[place][other_id]["display_score"] == 30, place          # the other run's clip: its own rating
         for key in RAW:                                                      # and nothing else about its clip moved
             assert after[place][other_id][key] == before[place][other_id][key], (place, key)
     for place in after:                                                      # its own raw numbers did not move either
@@ -123,14 +115,14 @@ def test_every_clip_response_carries_the_display_score_and_the_raw_numbers_stay(
                for clips in after.values() for c in clips.values())
 
     patched = client.patch(f"/v1/clips/{first_id}", json={"title": "mine"}, headers=headers).json()
-    assert (patched["display_score"], patched["rank"], patched["title"], patched["virality"]["score"]) == (79, 2, "mine", 64)
+    assert (patched["display_score"], patched["rank"], patched["title"], patched["virality"]["score"]) == (64, 2, "mine", 64)
 
-    with new_session() as db:                                                # the best clip is deleted: the others re-spread
+    with new_session() as db:                                                # the best clip is deleted: the others do not move
         db.get(Clip, ids["best"]).deleted_at = utcnow()
         db.commit()
     for place, clips in views(client, headers, up["upload_id"], job_a).items():
         assert ids["best"] not in clips, place
-        assert (clips[first_id]["display_score"], clips[ids["low"]]["display_score"]) == (94, 55), place   # top 94.32, floor 55
+        assert (clips[first_id]["display_score"], clips[ids["low"]]["display_score"]) == (64, 40), place
         assert clips[ids["unrated"]]["display_score"] is None, place
 
 

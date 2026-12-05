@@ -717,8 +717,8 @@ CALL_CEILING_TOKENS = (20_000, 1024)      # the most one call could use: a gener
 def judge_hero(work: Path, out: Path, public: Path, model_name: str, section: str = "hero-vertical-clips",
                cids: list | None = None) -> int:
     """Rate each published hero clip with the app's judge: the clip's spoken words, its length and signal shares,
-    and a frame of the rendered clip. Stores the four sub-scores, the raw score and the display rating (app.scoring
-    across these clips, as across one job's clips) on the candidate, with rating_source "ai". Every API response is
+    and a frame of the rendered clip. Stores the four sub-scores, the raw score and the display rating (app.scoring:
+    the AI's own rating as the app shows it) on the candidate, with rating_source "ai". Every API response is
     logged with its tokens and cost; no call starts that could take the total past JUDGE_CAP_USD. A clip the judge
     fails on keeps its signal-only rating."""
     import httpx
@@ -809,7 +809,7 @@ def judge_hero(work: Path, out: Path, public: Path, model_name: str, section: st
                            ai_scores=score["scores"], scoring_version=score["scoring_version"],
                            ai_reason=meta.get("reason"), ai_kind=meta.get("kind"),
                            ai_calls=[x for x in calls if x["cid"] == cid])
-    # The display rating is calibrated across every AI-rated clip of the section, as across one job's clips.
+    # The display rating is what the app shows for the clip: the AI's own rating, a whole number (app/scoring.py).
     judged = [c for c in by_cid.values() if c.get("rating_source") == "ai" and "rating_raw" in c]
     for c, display in zip(judged, display_scores([c["rating_raw"] for c in judged])):
         c["rating"] = display
